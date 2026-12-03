@@ -597,15 +597,35 @@ impl WorkspaceBaseSnapshotIndex {
         let mut noop_progress = |_event: IndexProgress| {};
         let mut noop_cancel = || false;
         let on_progress = options.progress.take().unwrap_or(&mut noop_progress);
-        let should_cancel = options.should_cancel.take().unwrap_or(&mut noop_cancel);
-        Self::build_internal(
-            build_config,
+        let mut should_cancel = options.should_cancel.take().unwrap_or(&mut noop_cancel);
+        let build_config = build_config.normalized()?;
+        check_cancel(&mut should_cancel)?;
+        let _build_lock = BaseSnapshotBuildLock::acquire(&build_config, &mut should_cancel)?;
+        Self::build_locked(
+            &build_config,
             repo_id,
             options.build_mode,
             options.require_git_head,
             on_progress,
             should_cancel,
         )
+    }
+
+    pub(crate) fn build_and_open(
+        build_config: &BuildConfig,
+        repo_id: &RepoId,
+    ) -> Result<IndexSnapshotReader> {
+        let build_config = build_config.normalized()?;
+        let _build_lock = BaseSnapshotBuildLock::acquire(&build_config, &mut || false)?;
+        Self::build_locked(
+            &build_config,
+            repo_id,
+            BaseSnapshotBuildMode::ReuseExistingSnapshot,
+            false,
+            |_| {},
+            || false,
+        )?;
+        Self::open_read_only(&build_config)?.open_committed()
     }
 
     pub(crate) fn rebuild_with_options(
@@ -801,7 +821,7 @@ impl WorkspaceBaseSnapshotIndex {
         index_root.join("BASE_SNAPSHOT_META.json")
     }
 
-    fn build_internal<F, C>(
+    fn build_locked<F, C>(
         build_config: &BuildConfig,
         repo_id: &RepoId,
         build_mode: BaseSnapshotBuildMode,
@@ -813,9 +833,6 @@ impl WorkspaceBaseSnapshotIndex {
         F: FnMut(IndexProgress),
         C: FnMut() -> bool,
     {
-        let build_config = build_config.normalized()?;
-        check_cancel(&mut should_cancel)?;
-        let _build_lock = BaseSnapshotBuildLock::acquire(&build_config, &mut should_cancel)?;
         report_progress(
             &mut on_progress,
             IndexProgressPhase::Scanning,
@@ -824,10 +841,10 @@ impl WorkspaceBaseSnapshotIndex {
             None,
         );
         let resolved =
-            resolve_base_snapshot_build(&build_config, require_git_head, &mut should_cancel)?;
+            resolve_base_snapshot_build(build_config, require_git_head, &mut should_cancel)?;
 
         if build_mode == BaseSnapshotBuildMode::ReuseExistingSnapshot {
-            if let Some(metadata) = reusable_snapshot_metadata(&build_config, &resolved)? {
+            if let Some(metadata) = reusable_snapshot_metadata(build_config, &resolved)? {
                 check_cancel(&mut should_cancel)?;
                 report_progress(
                     &mut on_progress,
@@ -857,14 +874,14 @@ impl WorkspaceBaseSnapshotIndex {
             None,
         );
         Self::rebuild_for_snapshot_identity_locked(
-            &build_config,
+            build_config,
             repo_id,
             &resolved.snapshot_key,
             resolved.head_commit.as_deref(),
             &mut on_progress,
             &mut should_cancel,
         )?;
-        let metadata = Self::read_snapshot_metadata(&build_config)?
+        let metadata = Self::read_snapshot_metadata(build_config)?
             .ok_or_else(|| AppError::InvalidIndex("base snapshot metadata is missing".into()))?;
         report_progress(
             &mut on_progress,

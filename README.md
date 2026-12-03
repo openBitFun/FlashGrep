@@ -17,7 +17,7 @@ FlashGrep is an open-source project in the [openBitFun](https://github.com/openB
 
 <p align="center"><em>Search the index first, then verify only the small set of relevant files.</em></p>
 
-[中文](#中文) · [Install FlashGrep for AI agents](#install-flashgrep-for-ai-agents) · [Architecture](#architecture) · [MCP integration](#mcp-integration)
+[中文](#中文) · [Use from Rust](#use-from-rust) · [Install FlashGrep for AI agents](#install-flashgrep-for-ai-agents) · [Architecture](#architecture) · [MCP integration](#mcp-integration)
 
 ## Why FlashGrep
 
@@ -113,6 +113,34 @@ The daemon and MCP APIs expose three freshness policies:
 | `filesystem` | Scan the current files directly without updating the index. |
 
 Use `reconciled` when a caller needs known changes published before the query, and `filesystem` when it needs a direct current-filesystem read. Neither direct scanning nor reconciliation is an atomic snapshot across concurrent edits.
+
+## Use from Rust
+
+Add FlashGrep from crates.io to your Rust project.
+
+```bash
+cargo add flashgrep
+```
+
+```rust
+use flashgrep::Repository;
+
+fn main() -> flashgrep::Result<()> {
+    let repo = Repository::open("/path/to/repository")?;
+    for hit in repo.search(r"fn\s+main\b")? {
+        println!("{}:{}", hit.path, hit.line_number);
+    }
+    Ok(())
+}
+```
+
+`Repository::open` builds or reuses the index in `.flashgrep-index-engine/embedded`. It searches the supplied directory in-process and works with ordinary directories and Git worktrees. Reuse the handle for repeated searches of the same snapshot. Reopen the directory to pick up additions, removals, and file size or modification time changes.
+
+Run the [example](examples/rust_search.rs) from a FlashGrep checkout.
+
+```bash
+cargo run --release --example rust_search -- /path/to/repository 'fn\s+main\b'
+```
 
 ## MCP integration
 
@@ -268,7 +296,7 @@ The main components are:
 
 The on-disk index normally lives under `.flashgrep-index-engine/` and is separate from the source tree. A base snapshot is immutable after publication; workspace overlays contain published changes. A query therefore reads a consistent `base + overlay` view while background tasks build, merge, reclaim, or recover newer layers.
 
-The stable external contract is the daemon protocol described in [`docs/daemon_protocol.md`](docs/daemon_protocol.md). Rust library modules outside that protocol remain useful for tests, benchmarks, and expert integrations, but they are intentionally not the primary compatibility surface.
+Use the daemon protocol for cross-process integrations and `flashgrep::Repository` for in-process Rust search. See the [daemon protocol](docs/daemon_protocol.md) and [Rust example](#use-from-rust).
 
 ## Benchmarks and experiments
 
@@ -351,6 +379,10 @@ FlashGrep 是 openBitFun 组织下的高性能代码检索引擎，也是 OpenBi
 cargo install flashgrep --locked
 flashgrep --version
 ```
+
+### 在 Rust 项目中使用
+
+通过 `cargo add flashgrep` 从 crates.io 添加依赖后，用 `Repository::open(path)?.search(pattern)?` 在进程内搜索。首次打开会建索引，之后可复用同一个快照。重新打开目录即可纳入新增、删除以及大小或修改时间有变化的文件。[Rust 示例](#use-from-rust)
 
 ## 给其他 AI Agent 安装 FlashGrep
 

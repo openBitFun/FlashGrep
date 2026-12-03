@@ -2,12 +2,12 @@
 
 ## 目标
 
-`flashgrep` 对外稳定接口以 daemon 进程协议为准。
+本文描述 FlashGrep 的跨进程协议。
 
 对接入方式的建议是：
 
 - 跨语言 / 跨进程 / 自定义 transport 封装：以本协议为准。
-- Rust 调用方：优先使用 `DaemonClient` / `ManagedDaemonClient` 这类基础客户端封装，避免直接拼 protocol 请求。
+- Rust 调用方可通过 `DaemonClient` 或 `ManagedDaemonClient` 接入 daemon，也可使用 `Repository` 在进程内搜索。参见 [Rust 示例](../README.md#use-from-rust)。
 
 这个协议面向三类调用方：
 
@@ -25,7 +25,6 @@ v1 采用 `JSON-RPC 2.0` 风格消息：
 ## 非目标
 
 - 不暴露底层索引文件格式
-- 不承诺 Rust crate root 导出的 API 稳定
 - 不暴露内部 workspace probe / rescan 的原始事件流
 - 不在 v1 中提供通用订阅 DSL
 

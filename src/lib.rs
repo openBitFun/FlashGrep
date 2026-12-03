@@ -1,3 +1,8 @@
+//! Indexed code search for Rust applications.
+//!
+//! Use [`Repository`] to open a directory and search it in-process. Use
+//! [`daemon`] to integrate with a separate FlashGrep service.
+
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 mod base_snapshot_build;
@@ -17,6 +22,7 @@ mod path_utils;
 mod planner;
 mod progress;
 mod query_runtime;
+mod repository;
 mod search;
 mod search_engine;
 #[cfg(test)]
@@ -27,6 +33,8 @@ mod workspace;
 mod worktree_diff;
 
 pub use error::{AppError, Result};
+pub use repository::Repository;
+pub use search::LineMatch;
 
 #[deprecated(
     note = "Index lifecycle option types remain available for workspace/base snapshot orchestration, but prefer the daemon process API for external integrations."

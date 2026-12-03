@@ -60,9 +60,12 @@ impl SearchResults {
     }
 }
 
+/// The location of a matching source line.
 #[derive(Debug, Clone)]
 pub struct LineMatch {
+    /// File path. Searches through [`crate::Repository`] use directory-relative paths.
     pub path: String,
+    /// One-based line number.
     pub line_number: usize,
 }
 
