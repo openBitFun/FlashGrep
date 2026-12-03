@@ -9,7 +9,6 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::Arc,
     time::SystemTime,
 };
@@ -79,7 +78,7 @@ impl RepoRuntime {
         let paths = if let Some(index_path) = &index_path {
             // A replaced index must not get cached under the identity read before
             // ls-files. Leave pending discovery retryable if Git is still mutating.
-            let output = Command::new("git")
+            let output = crate::process::command("git")
                 .env("GIT_OPTIONAL_LOCKS", "0")
                 .arg("-C")
                 .arg(&self.build_config.repo_path)
@@ -148,7 +147,7 @@ mod tests {
         let root = temp.path().join("repo");
         fs::create_dir(&root).unwrap();
         let git = |args: &[&str]| {
-            assert!(Command::new("git")
+            assert!(crate::process::command("git")
                 .arg("-C")
                 .arg(&root)
                 .args(args)

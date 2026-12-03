@@ -285,7 +285,7 @@ pub enum CorpusModeConfig {
     NoIgnore,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchModeConfig {
     FilesWithMatches,
@@ -654,7 +654,9 @@ pub enum SearchBackend {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResults {
     pub candidate_docs: usize,
+    #[serde(default)]
     pub searches_with_match: usize,
+    #[serde(default)]
     pub bytes_searched: u64,
     pub matched_lines: usize,
     pub matched_occurrences: usize,
@@ -671,7 +673,9 @@ pub struct SearchResults {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupedLineMatchResults {
     pub candidate_docs: usize,
+    #[serde(default)]
     pub searches_with_match: usize,
+    #[serde(default)]
     pub bytes_searched: u64,
     pub matched_lines: usize,
     pub matched_occurrences: usize,
@@ -705,6 +709,7 @@ pub struct CompactLineMatchResults {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LineMatchSummary {
+    #[serde(default)]
     pub files_with_matches: usize,
     #[serde(default)]
     pub top_files: Vec<LineMatchFileSummary>,

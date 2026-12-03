@@ -3,7 +3,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -274,7 +274,7 @@ impl ManagedDaemonClient {
             std::env::current_exe().ok(),
         );
 
-        let mut command = Command::new(program);
+        let mut command = crate::process::command(program);
         command
             .arg("serve")
             .arg("--bind")

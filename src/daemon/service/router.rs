@@ -39,8 +39,7 @@ impl DaemonService {
         self.handle_request(envelope.request)
     }
 
-    #[allow(dead_code)]
-    pub(super) fn handle_request_only(&self, request: Request) -> Result<Response> {
+    pub(in crate::daemon) fn handle_request_only(&self, request: Request) -> Result<Response> {
         self.handle_request(request)
             .map(|(response, _, _)| response)
     }

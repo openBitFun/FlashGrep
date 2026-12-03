@@ -1,7 +1,8 @@
 //! Indexed code search for Rust applications.
 //!
 //! Use [`Repository`] to open a directory and search it in-process. Use
-//! [`daemon`] to integrate with a separate FlashGrep service.
+//! [`daemon::EmbeddedSearch`] for in-process index lifecycle and scoped queries,
+//! or [`daemon`] to integrate with a separate FlashGrep process.
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
@@ -20,6 +21,7 @@ pub mod index_engine;
 mod path_filter;
 mod path_utils;
 mod planner;
+mod process;
 mod progress;
 mod query_runtime;
 mod repository;

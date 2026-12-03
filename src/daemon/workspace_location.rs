@@ -1,7 +1,4 @@
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::path::{Path, PathBuf};
 
 use crate::{
     config::{BuildConfig, CorpusMode, TokenizerMode},
@@ -72,7 +69,7 @@ impl WorkspaceLocation {
         // Keep rejecting that accidental target without requiring Git for
         // ordinary directories or repositories that have not made a commit.
         if input.join("HEAD").is_file() && input.join("objects").is_dir() {
-            let bare = Command::new("git")
+            let bare = crate::process::command("git")
                 .env("GIT_OPTIONAL_LOCKS", "0")
                 .arg("-C")
                 .arg(&input)
@@ -86,7 +83,7 @@ impl WorkspaceLocation {
                 ));
             }
         }
-        let git = Command::new("git")
+        let git = crate::process::command("git")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .arg("-C")
             .arg(&input)

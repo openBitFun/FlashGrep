@@ -383,7 +383,7 @@ fn build_rg_base_command(
 }
 
 fn build_rg_scope_command(build_config: &BuildConfig, scope: &PathFilterArgs) -> Command {
-    let mut command = Command::new("rg");
+    let mut command = crate::process::command("rg");
     command
         .current_dir(&build_config.repo_path)
         .arg("--color")
@@ -427,7 +427,7 @@ fn build_rg_scope_command(build_config: &BuildConfig, scope: &PathFilterArgs) ->
 }
 
 fn build_rg_files_command(build_config: &BuildConfig) -> Command {
-    let mut command = Command::new("rg");
+    let mut command = crate::process::command("rg");
     command
         .current_dir(&build_config.repo_path)
         .arg("--color")

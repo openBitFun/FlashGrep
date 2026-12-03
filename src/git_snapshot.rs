@@ -82,7 +82,7 @@ pub(crate) fn resolve_git_head_blocking(repo_root: &Path) -> Result<Option<Strin
         return Ok(Some(head));
     }
 
-    let output = Command::new("git")
+    let output = crate::process::command("git")
         .arg("-C")
         .arg(repo_root)
         .args(["rev-parse", "--verify", "HEAD"])
@@ -191,7 +191,7 @@ pub(crate) fn commit_diff_paths(
     to_commit: &str,
     should_cancel: &mut impl FnMut() -> bool,
 ) -> Result<GitCommitDiff> {
-    let mut command = Command::new("git");
+    let mut command = crate::process::command("git");
     command.arg("-C").arg(repo_root).args([
         "diff",
         "--raw",
@@ -431,7 +431,7 @@ mod git_blob_reader_pool_tests {
     use super::*;
 
     fn git(repo: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let status = crate::process::command("git")
             .arg("-C")
             .arg(repo)
             .args(args)
@@ -441,7 +441,7 @@ mod git_blob_reader_pool_tests {
     }
 
     fn head(repo: &Path) -> String {
-        let output = Command::new("git")
+        let output = crate::process::command("git")
             .arg("-C")
             .arg(repo)
             .args(["rev-parse", "HEAD"])
@@ -509,7 +509,7 @@ fn run_git_command<const N: usize>(
     args: [&str; N],
     should_cancel: &mut impl FnMut() -> bool,
 ) -> Result<Output> {
-    let mut command = Command::new("git");
+    let mut command = crate::process::command("git");
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
@@ -519,7 +519,7 @@ fn run_git_command<const N: usize>(
 }
 
 fn spawn_git_blob_reader_state(repo_root: &Path) -> Result<GitBlobReaderState> {
-    let mut command = Command::new("git");
+    let mut command = crate::process::command("git");
     command
         .arg("-C")
         .arg(repo_root)
@@ -679,10 +679,9 @@ mod head_resolution_tests {
 #[cfg(test)]
 mod commit_diff_tests {
     use super::*;
-    use std::process::Command;
 
     fn git(repo: &Path, args: &[&str]) {
-        let status = Command::new("git")
+        let status = crate::process::command("git")
             .arg("-C")
             .arg(repo)
             .args(args)
@@ -692,7 +691,7 @@ mod commit_diff_tests {
     }
 
     fn head(repo: &Path) -> String {
-        let output = Command::new("git")
+        let output = crate::process::command("git")
             .arg("-C")
             .arg(repo)
             .args(["rev-parse", "HEAD"])
