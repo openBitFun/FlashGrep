@@ -2,6 +2,24 @@
 name = "flashgrep"
 version = "0.2.17"
 edition = "2021"
+rust-version = "1.89"
+description = "Fast indexed code search for large repositories and coding agents"
+license = "MIT"
+repository = "https://github.com/openBitFun/FlashGrep"
+readme = "README.md"
+keywords = ["code-search", "grep", "indexing", "mcp"]
+categories = ["command-line-utilities", "text-processing"]
+include = [
+    "/Cargo.lock",
+    "/LICENSE",
+    "/README.md",
+    "/benchmarks/",
+    "/docs/",
+    "/examples/",
+    "/mcp/",
+    "/src/",
+    "/tests/",
+]
 
 [[bin]]
 name = "flashgrep"

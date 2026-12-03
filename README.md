@@ -53,44 +53,53 @@ These figures describe the Chromium benchmark setup documented in the project ma
 
 ## Quick start
 
-### Build from source
+### Install with Cargo
 
-Requirements: Rust 1.85+ with Cargo, and Node.js 18+ if you want to use the MCP server.
+```bash
+cargo install flashgrep --locked
+flashgrep --version
+```
+
+FlashGrep requires Rust 1.89 or newer. The Cargo installation provides the CLI and daemon. For the Node.js MCP server and agent skill, see [Install FlashGrep for AI agents](#install-flashgrep-for-ai-agents).
+
+### Build from source
 
 ```bash
 git clone https://github.com/openBitFun/FlashGrep.git
 cd FlashGrep
-cargo build --release
+cargo build --release --locked
 ```
 
 ### Start the daemon
 
+For a source build, use `./target/release/flashgrep` in the commands below.
+
 ```bash
 # Start the repository search server.
-./target/release/flashgrep serve --bind 127.0.0.1:4597
+flashgrep serve --bind 127.0.0.1:4597
 
 # Register a repository and start its index build.
-./target/release/flashgrep daemon open --repo /path/to/repository
-./target/release/flashgrep daemon build --repo-id /path/to/repository
+flashgrep daemon open --repo /path/to/repository
+flashgrep daemon build --repo-id /path/to/repository
 
 # Search through the daemon protocol.
-./target/release/flashgrep daemon search --repo-id /path/to/repository 'ManagedDaemonClient'
+flashgrep daemon search --repo-id /path/to/repository 'ManagedDaemonClient'
 
 # Inspect status or ask for a path glob.
-./target/release/flashgrep daemon status --repo-id /path/to/repository
-./target/release/flashgrep daemon glob --repo-id /path/to/repository -g '*.rs' src
+flashgrep daemon status --repo-id /path/to/repository
+flashgrep daemon glob --repo-id /path/to/repository -g '*.rs' src
 ```
 
 `build` is also available as a managed one-shot entry point. It starts or reuses the daemon, ensures the repository is registered, and returns while the base build can continue in the background:
 
 ```bash
-./target/release/flashgrep build --repo /path/to/repository
+flashgrep build --repo /path/to/repository
 ```
 
 For ordinary directories, or for a Git subdirectory that should have an independent filesystem index:
 
 ```bash
-./target/release/flashgrep build --repo /path/to/directory --no-git
+flashgrep build --repo /path/to/directory --no-git
 ```
 
 ### Search freshness
@@ -294,7 +303,7 @@ cargo clippy --all-targets --all-features
 cargo test --all-targets --all-features
 ```
 
-The project uses GitHub Actions to build release binaries for Linux, macOS, and Windows and to assemble the MCP distribution bundle. Push a version tag such as `v0.2.17` to publish release assets through the workflow in [`.github/workflows/build-packages.yml`](.github/workflows/build-packages.yml).
+The project uses GitHub Actions to build release binaries for Linux, macOS, and Windows and to assemble the MCP distribution bundle. Push a version tag such as `v0.2.17` to publish GitHub release assets through the [build-packages workflow](https://github.com/openBitFun/FlashGrep/actions/workflows/build-packages.yml).
 
 When changing execution paths, keep one clear primary path. Compatibility branches should exist only when they represent a real external constraint; the index engine and daemon are deliberately organized around a single published workspace view.
 
@@ -333,6 +342,15 @@ FlashGrep 是 openBitFun 组织下的高性能代码检索引擎，也是 OpenBi
 - MCP server，可接入 Claude Code、Codex、Cursor、Trae 等 MCP 宿主；
 - `published`、`reconciled`、`filesystem` 三种查询新鲜度；
 - Linux、macOS、Windows 的 release 构建和 MCP 分发包。
+
+### 通过 Cargo 安装
+
+安装命令行工具和 daemon 需要 Rust 1.89 或更新版本。
+
+```bash
+cargo install flashgrep --locked
+flashgrep --version
+```
 
 ## 给其他 AI Agent 安装 FlashGrep
 
@@ -387,7 +405,7 @@ Fall back to built-in search only when FlashGrep MCP is unavailable or cannot op
 ```bash
 git clone https://github.com/openBitFun/FlashGrep.git
 cd FlashGrep
-cargo build --release
+cargo build --release --locked
 ./target/release/flashgrep serve --bind 127.0.0.1:4597
 ./target/release/flashgrep daemon open --repo /path/to/repository
 ./target/release/flashgrep daemon build --repo-id /path/to/repository
