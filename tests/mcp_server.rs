@@ -52,7 +52,13 @@ fn mcp_initialize_and_tools_list_do_not_open_invalid_default_repo() {
     );
     assert_eq!(
         initialize["result"]["serverInfo"]["version"],
-        Value::String(env!("CARGO_PKG_VERSION").into())
+        Value::String(
+            serde_json::from_str::<Value>(include_str!("../mcp/package.json"))
+                .expect("MCP package manifest should be valid JSON")["version"]
+                .as_str()
+                .expect("MCP package manifest should have a version")
+                .to_string()
+        )
     );
 
     let tools = send_mcp_request(
