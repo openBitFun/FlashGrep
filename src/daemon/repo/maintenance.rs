@@ -128,6 +128,17 @@ impl RepoRuntime {
             return;
         }
 
+        // Select the work and consume its events under the same discovery
+        // lock as a build or explicit refresh. A decision taken before waiting
+        // for that publisher may already have been satisfied by the time it runs.
+        let _discovery = match self.workspace_discovery_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.schedule_workspace_probe(GIT_WORKSPACE_EVENT_RETRY_DELAY);
+                return;
+            }
+        };
         let state = match self.state.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -147,18 +158,6 @@ impl RepoRuntime {
                     | RepoPhase::RebuildingBaseSnapshot
                     | RepoPhase::Degraded
             );
-
-        // A synchronous build has no task id but holds discovery until its
-        // initial full reconciliation is published.
-        if stranded
-            && matches!(
-                self.workspace_discovery_lock.try_lock(),
-                Err(std::sync::TryLockError::WouldBlock)
-            )
-        {
-            self.schedule_workspace_probe(STRANDED_RECOVERY_PROBE_INTERVAL);
-            return;
-        }
 
         if !ready_for_probe && !stranded {
             self.schedule_workspace_probe(probe_interval);
@@ -210,9 +209,12 @@ impl RepoRuntime {
             }
         }
         let probe_result = if event_driven_probe {
-            self.probe_workspace_overlay_from_events()
+            self.probe_workspace_events_locked()
         } else {
-            self.probe_workspace_overlay()
+            if std::env::var_os("FLASHGREP_LOG_FULL_SCANS").is_some() {
+                eprintln!("flashgrep[workspace-scan-trigger] maintenance stranded={stranded} overdue={full_overdue} healthy={} pending={} watcher={}", state.probe_healthy, self.workspace_probe_pending(), self.workspace_watcher_active());
+            }
+            self.probe_workspace_overlay_locked()
         };
 
         if let Err(error) = probe_result {
@@ -387,6 +389,19 @@ mod tests {
             .workspace_watcher_active
             .store(true, Ordering::Relaxed);
         runtime.build_base_snapshot().unwrap();
+        // A worker woken by a named event while a builder still owns
+        // discovery must leave that notification for the builder to cover.
+        {
+            let _building = runtime.workspace_discovery_lock.lock().unwrap();
+            runtime.enqueue_workspace_events(
+                vec![root.join("base.rs")],
+                super::super::watch::WorkspaceProbeScope::Paths,
+            );
+            runtime.run_workspace_probe_maintenance();
+            assert!(runtime.has_pending_workspace_events());
+            runtime.reconcile_after_base_build().unwrap();
+        }
+        assert!(!runtime.has_pending_workspace_events());
         fs::write(root.join("unobserved.rs"), "NEW").unwrap();
         runtime
             .maintenance_worker

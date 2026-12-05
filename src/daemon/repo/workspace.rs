@@ -374,16 +374,7 @@ impl RepoRuntime {
         }
     }
 
-    pub(super) fn probe_workspace_overlay(&self) -> Result<bool> {
-        let _discovery = self
-            .workspace_discovery_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        self.probe_workspace_overlay_locked()
-    }
-
-    fn probe_workspace_overlay_locked(&self) -> Result<bool> {
+    pub(super) fn probe_workspace_overlay_locked(&self) -> Result<bool> {
         record_probe_mode_for_test("full");
         match self.current_base_snapshot_key() {
             Ok(Some(snapshot_key)) => {
@@ -429,6 +420,10 @@ impl RepoRuntime {
             .workspace_discovery_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.probe_workspace_events_locked()
+    }
+
+    pub(super) fn probe_workspace_events_locked(&self) -> Result<bool> {
         let events = self.take_workspace_events();
         if !events.observed && !self.workspace_probe_pending() {
             return Ok(true);
@@ -437,6 +432,14 @@ impl RepoRuntime {
         let result = if scoped {
             self.probe_workspace_event_batch(&events)
         } else {
+            if std::env::var_os("FLASHGREP_LOG_FULL_SCANS").is_some() {
+                eprintln!(
+                    "flashgrep[workspace-scan-trigger] events scope={:?} paths={} observed={}",
+                    events.scope,
+                    events.candidate_paths.len(),
+                    events.observed
+                );
+            }
             self.probe_workspace_overlay_locked()
         };
         if let Err(error) = &result {
