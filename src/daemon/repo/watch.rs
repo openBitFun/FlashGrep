@@ -291,9 +291,11 @@ impl RepoRuntime {
                 }
             }
         }
-        drop(buffer);
+        // Completion reads this same buffer under its lock. A delayed store
+        // after unlocking could mark an already consumed batch pending again.
         self.workspace_probe_pending
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(true, std::sync::atomic::Ordering::Release);
+        drop(buffer);
         self.invalidate_glob_cache();
         self.schedule_workspace_probe(super::maintenance::GIT_WORKSPACE_EVENT_RETRY_DELAY);
         self.emit_workspace_status_changed();
