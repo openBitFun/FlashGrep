@@ -641,7 +641,7 @@ impl RepoRuntime {
         )))
     }
 
-    fn current_path_matches_corpus(&self, path: &Path) -> Result<bool> {
+    pub(super) fn current_path_matches_corpus(&self, path: &Path) -> Result<bool> {
         if !crate::files::workspace_path_is_eligible(
             &self.build_config.repo_path,
             path,

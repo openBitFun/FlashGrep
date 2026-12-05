@@ -76,6 +76,45 @@ fn serve_writes_and_removes_state_file() {
 }
 
 #[test]
+fn state_file_guard_preserves_state_replaced_by_another_instance() {
+    let temp = tempdir().expect("temp dir should succeed");
+    let state_file = temp.path().join("daemon-state.json");
+    let owner = DaemonStateFile {
+        version: 1,
+        addr: "127.0.0.1:41001".into(),
+        pid: std::process::id(),
+        updated_unix_secs: 1,
+    };
+    for replacement in [
+        DaemonStateFile {
+            addr: "127.0.0.1:41002".into(),
+            ..owner.clone()
+        },
+        DaemonStateFile {
+            pid: owner.pid.saturating_add(1),
+            ..owner.clone()
+        },
+    ] {
+        fs::write(
+            &state_file,
+            serde_json::to_vec(&replacement).expect("replacement state should serialize"),
+        )
+        .expect("replacement state should be written");
+
+        drop(StateFileGuard {
+            path: Some(state_file.clone()),
+            addr: owner.addr.clone(),
+            pid: owner.pid,
+        });
+
+        assert!(state_file.exists());
+        let current = read_state_file(&state_file).unwrap();
+        assert_eq!(current.pid, replacement.pid);
+        assert_eq!(current.addr, replacement.addr);
+    }
+}
+
+#[test]
 fn initialized_connection_receives_task_notifications() {
     if !supports_tcp_server_tests() {
         return;

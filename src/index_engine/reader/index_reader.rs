@@ -30,7 +30,7 @@ use crate::{
         types::DocKey,
         writer::IndexDocument,
     },
-    planner::plan as build_regex_query_plan,
+    planner::plan_query as build_regex_query_plan,
     query_runtime::{
         requires_multiline_verification, verify_candidate_sources_with_resolver, CountVerifyKind,
         CountVerifyPlan, LinePrefilter, SearchVerifyPlan, VerifyCandidateSource,
@@ -39,7 +39,6 @@ use crate::{
     search_engine::{search_documents, SearchDocument},
     Result,
 };
-use regex::RegexBuilder;
 
 pub use self::catalog::{SnapshotPathCatalog, SnapshotPathEntry, SnapshotVisibleKeys};
 
@@ -486,20 +485,7 @@ impl IndexSnapshotReader {
             return Ok(results);
         }
 
-        let regex = RegexBuilder::new(&query.pattern)
-            .case_insensitive(query.case_insensitive)
-            .build()?;
-        self.search_with_regex(query, &plan, &regex, excluded_paths)
-    }
-
-    fn search_with_regex(
-        &self,
-        query: &QueryRequest,
-        plan: &QueryPlan,
-        _regex: &regex::Regex,
-        excluded_paths: Option<&std::collections::HashSet<String>>,
-    ) -> Result<SearchResults> {
-        self.search_with_regex_profiled(query, plan, None, None, excluded_paths)
+        self.search_with_regex_profiled(query, &plan, None, None, excluded_paths)
     }
 
     fn search_with_regex_profiled(

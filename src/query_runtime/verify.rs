@@ -79,7 +79,7 @@ pub(crate) fn requires_multiline_verification(config: &QueryConfig) -> Result<bo
         .dot_matches_new_line(config.dot_matches_new_line);
     let hir = parser
         .build()
-        .parse(&config.regex_pattern)
+        .parse(&config.planning_pattern())
         .map_err(|error| crate::error::AppError::InvalidPattern(error.to_string()))?;
     Ok(hir_can_match_line_terminator(&hir))
 }

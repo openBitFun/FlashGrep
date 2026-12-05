@@ -366,17 +366,19 @@ fn build_rg_base_command(
     }
     if query.fixed_strings {
         command.arg("--fixed-strings");
+    }
+    if query.patterns.is_empty() {
+        command.arg("-e").arg(&query.regex_pattern);
+    } else {
         for pattern in &query.patterns {
             command.arg("-e").arg(pattern);
         }
-    } else {
-        if query.word_regexp {
-            command.arg("--word-regexp");
-        }
-        if query.line_regexp {
-            command.arg("--line-regexp");
-        }
-        command.arg("-e").arg(&query.regex_pattern);
+    }
+    if query.word_regexp {
+        command.arg("--word-regexp");
+    }
+    if query.line_regexp {
+        command.arg("--line-regexp");
     }
 
     command
@@ -522,9 +524,59 @@ fn rg_line_number(data: &Value) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::StreamingRgProcess;
+    use super::{run_rg_search, StreamingRgProcess};
+    use crate::{
+        config::{BuildConfig, QueryConfig},
+        path_filter::PathFilterArgs,
+        search::SearchMode,
+    };
     use std::io::BufRead;
     use std::process::Command;
+
+    #[test]
+    fn fixed_string_search_preserves_word_and_line_options() {
+        let temp = tempfile::tempdir().expect("temporary directory should be created");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repository directory should be created");
+        std::fs::write(repo.join("sample.txt"), "xneedley\nneedle\n  exact line\n")
+            .expect("sample file should be written");
+        let build = BuildConfig {
+            repo_path: repo,
+            storage_root: temp.path().join("index"),
+            git_mode: crate::config::GitMode::Filesystem,
+            ..BuildConfig::default()
+        };
+
+        let word_results = run_rg_search(
+            &build,
+            &QueryConfig {
+                regex_pattern: "needle".into(),
+                patterns: vec!["needle".into()],
+                fixed_strings: true,
+                word_regexp: true,
+                search_mode: SearchMode::CountOnly,
+                ..QueryConfig::default()
+            },
+            &PathFilterArgs::default(),
+        )
+        .expect("word-regexp query should run");
+        assert_eq!(word_results.matched_lines, 1);
+
+        let line_results = run_rg_search(
+            &build,
+            &QueryConfig {
+                regex_pattern: "  exact line".into(),
+                patterns: vec!["  exact line".into()],
+                fixed_strings: true,
+                line_regexp: true,
+                search_mode: SearchMode::CountOnly,
+                ..QueryConfig::default()
+            },
+            &PathFilterArgs::default(),
+        )
+        .expect("line-regexp query should run");
+        assert_eq!(line_results.matched_lines, 1);
+    }
 
     #[cfg(unix)]
     #[test]

@@ -215,7 +215,7 @@ impl IndexSnapshotReader {
             let verify_started = Instant::now();
             let config = query_request_to_runtime_config(query);
             let multiline_verifier = requires_multiline_verification(&config)?;
-            let query_plan = build_regex_query_plan(&config.regex_pattern)?;
+            let query_plan = build_regex_query_plan(&config)?;
             let line_prefilter = (!multiline_verifier)
                 .then(|| LinePrefilter::compile(&config, &query_plan))
                 .flatten();
@@ -275,7 +275,7 @@ impl IndexSnapshotReader {
         }
         let config = query_request_to_runtime_config(query);
         let multiline_verifier = requires_multiline_verification(&config)?;
-        let query_plan = build_regex_query_plan(&config.regex_pattern)?;
+        let query_plan = build_regex_query_plan(&config)?;
         let line_prefilter = (!multiline_verifier)
             .then(|| LinePrefilter::compile(&config, &query_plan))
             .flatten();
@@ -372,7 +372,7 @@ impl IndexSnapshotReader {
 
         let config = query_request_to_runtime_config(query);
         let multiline_verifier = requires_multiline_verification(&config)?;
-        let query_plan = build_regex_query_plan(&config.regex_pattern)?;
+        let query_plan = build_regex_query_plan(&config)?;
         let line_prefilter = (!multiline_verifier)
             .then(|| LinePrefilter::compile(&config, &query_plan))
             .flatten();

@@ -112,8 +112,7 @@ pub struct CandidateBranch {
 
 impl QueryPlan {
     pub fn build(request: QueryRequest, tokenizer: &PostingTokenizerConfig) -> Self {
-        let (candidate_branches, fallback_to_scan) =
-            build_candidate_branches(&request.pattern, tokenizer, request.case_insensitive);
+        let (candidate_branches, fallback_to_scan) = build_candidate_branches(&request, tokenizer);
         Self {
             request,
             candidate_branches,
@@ -123,11 +122,10 @@ impl QueryPlan {
 }
 
 fn build_candidate_branches(
-    pattern: &str,
+    request: &QueryRequest,
     tokenizer: &PostingTokenizerConfig,
-    case_insensitive: bool,
 ) -> (Vec<CandidateBranch>, bool) {
-    let regex_plan = match crate::planner::plan(pattern) {
+    let regex_plan = match crate::planner::plan_query(&request.to_config()) {
         Ok(plan) => plan,
         Err(_) => return (Vec::new(), true),
     };
@@ -140,7 +138,7 @@ fn build_candidate_branches(
         .into_iter()
         .map(|branch| CandidateBranch {
             grams: collect_branch_grams(&branch.literals, tokenizer),
-            ordered_literals: collect_branch_literals(&branch.literals, case_insensitive),
+            ordered_literals: collect_branch_literals(&branch.literals, request.case_insensitive),
         })
         .collect::<Vec<_>>();
 

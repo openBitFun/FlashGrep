@@ -73,7 +73,7 @@ impl RepoRuntime {
                 repo_id: self.repo_id.clone(),
                 backend: QueryBackend::ScanFallback,
                 status: self.status_snapshot(),
-                results: self.scan_workspace_search(&request.query, filter.as_ref())?,
+                results: self.scan_workspace_search(&request.query, &scope, filter.as_ref())?,
             });
         }
         if request.freshness == crate::config::QueryFreshness::Reconciled {
@@ -87,7 +87,7 @@ impl RepoRuntime {
                     repo_id: self.repo_id.clone(),
                     backend: QueryBackend::ScanFallback,
                     status: self.status_snapshot(),
-                    results: self.scan_workspace_search(&request.query, filter.as_ref())?,
+                    results: self.scan_workspace_search(&request.query, &scope, filter.as_ref())?,
                 });
             }
         }
@@ -137,8 +137,6 @@ impl RepoRuntime {
                     Err(error) => return Err(error),
                 };
                 let dirty_stats = self.dirty_catalog_stats();
-                let has_dirty = !dirty_stats.is_empty();
-                let overlay_snapshot = if has_dirty { overlay_snapshot } else { None };
                 let workspace_snapshot = match self
                     .workspace_search_view
                     .open_workspace_query_snapshot(base_snapshot, overlay_snapshot)
@@ -146,25 +144,23 @@ impl RepoRuntime {
                     Ok(snapshot) => snapshot,
                     Err(AppError::InvalidIndex(_)) => {
                         self.enqueue_full_workspace_probe();
-                        return Ok(SearchResponse {
-                            repo_id: self.repo_id.clone(),
-                            backend: QueryBackend::ScanFallback,
-                            status: self.status_snapshot(),
-                            results: self.scan_workspace_search(&request.query, filter.as_ref())?,
-                        });
+                        return self.search_during_transition(
+                            &request,
+                            &scope,
+                            filter.as_ref(),
+                            status,
+                        );
                     }
                     Err(error) => return Err(error),
                 };
                 let mut response_status = status.clone();
                 super::status::apply_repo_status_dirty_fields(&mut response_status, dirty_stats);
-                let backend = if has_dirty {
+                let backend = if workspace_snapshot.is_dirty() {
                     QueryBackend::IndexedWorkspaceView
                 } else {
                     QueryBackend::IndexedClean
                 };
-                let overlay_snapshot_unavailable_for_dirty =
-                    has_dirty && !workspace_snapshot.has_overlay_snapshot();
-                if overlay_snapshot_unavailable_for_dirty {
+                if !dirty_stats.is_empty() && !workspace_snapshot.has_overlay_snapshot() {
                     self.schedule_workspace_probe(Duration::from_millis(0));
                 }
                 if !workspace_snapshot.has_base_snapshot() {
@@ -186,65 +182,21 @@ impl RepoRuntime {
                     Ok(results) => results,
                     Err(AppError::InvalidIndex(_)) => {
                         self.schedule_workspace_probe(Duration::from_millis(0));
-                        match self.workspace_search_view.search_workspace_snapshots(
-                            &request.query,
-                            &query_filters,
+                        return self.search_during_transition(
+                            &request,
+                            &scope,
                             filter.as_ref(),
-                            workspace_snapshot.base_snapshot(),
-                            None,
-                        ) {
-                            Ok(results) => results,
-                            Err(AppError::InvalidIndex(_)) => {
-                                return self.search_during_transition(
-                                    &request,
-                                    &scope,
-                                    filter.as_ref(),
-                                    response_status,
-                                );
-                            }
-                            Err(AppError::Io(error))
-                                if error.kind() == std::io::ErrorKind::NotFound =>
-                            {
-                                return self.search_during_transition(
-                                    &request,
-                                    &scope,
-                                    filter.as_ref(),
-                                    response_status,
-                                );
-                            }
-                            Err(error) => return Err(error),
-                        }
+                            response_status,
+                        );
                     }
                     Err(AppError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                         self.schedule_workspace_probe(Duration::from_millis(0));
-                        match self.workspace_search_view.search_workspace_snapshots(
-                            &request.query,
-                            &query_filters,
+                        return self.search_during_transition(
+                            &request,
+                            &scope,
                             filter.as_ref(),
-                            workspace_snapshot.base_snapshot(),
-                            None,
-                        ) {
-                            Ok(results) => results,
-                            Err(AppError::InvalidIndex(_)) => {
-                                return self.search_during_transition(
-                                    &request,
-                                    &scope,
-                                    filter.as_ref(),
-                                    response_status,
-                                );
-                            }
-                            Err(AppError::Io(error))
-                                if error.kind() == std::io::ErrorKind::NotFound =>
-                            {
-                                return self.search_during_transition(
-                                    &request,
-                                    &scope,
-                                    filter.as_ref(),
-                                    response_status,
-                                );
-                            }
-                            Err(error) => return Err(error),
-                        }
+                            response_status,
+                        );
                     }
                     Err(error) => return Err(error),
                 };
@@ -276,7 +228,7 @@ impl RepoRuntime {
                 paths,
             });
         }
-        let paths = match super::run_rg_glob(&self.build_config, &scope, filter.as_ref()) {
+        let mut paths = match super::run_rg_glob(&self.build_config, &scope, filter.as_ref()) {
             Ok(paths) => paths,
             Err(_) => {
                 let roots = scan_roots(&self.build_config.repo_path, &scope);
@@ -302,6 +254,21 @@ impl RepoRuntime {
                 paths
             }
         };
+        for member in self.git_membership(false)?.iter() {
+            let path = crate::path_utils::normalize_lexical_path(
+                &self.build_config.repo_path.join(member),
+            );
+            if filter
+                .as_ref()
+                .is_some_and(|filter| !filter.matches_file(&path))
+                || !self.current_path_matches_corpus(&path)?
+            {
+                continue;
+            }
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        paths.sort_unstable();
+        paths.dedup();
         if self.glob_cache_epoch.load(Ordering::Relaxed) == cache_epoch {
             self.store_glob_cache(cache_epoch, cache_key, &paths);
         }
@@ -439,7 +406,7 @@ impl RepoRuntime {
                     repo_id: self.repo_id.clone(),
                     backend: QueryBackend::ScanFallback,
                     status: self.status_snapshot(),
-                    results: self.scan_search_fallback(&request.query, filter)?,
+                    results: self.scan_workspace_search(&request.query, scope, filter)?,
                 })
             }
         }
@@ -448,10 +415,12 @@ impl RepoRuntime {
     fn scan_workspace_search(
         &self,
         query: &crate::config::QueryConfig,
+        scope: &PathFilterArgs,
         filter: Option<&PathFilter>,
     ) -> Result<crate::search::SearchResults> {
         let mut files = Vec::new();
-        for path in self.workspace_inventory_paths(None)? {
+        let scopes = (!scope.roots.is_empty()).then_some(scope.roots.as_slice());
+        for path in self.workspace_inventory_paths(scopes)? {
             let path = Path::new(&path);
             if filter.is_some_and(|filter| !filter.matches_file(path)) {
                 continue;
@@ -477,14 +446,6 @@ impl RepoRuntime {
             }
         }
         crate::search_engine::search_scanned_files(query, &files)
-    }
-
-    fn scan_search_fallback(
-        &self,
-        query: &crate::config::QueryConfig,
-        filter: Option<&PathFilter>,
-    ) -> Result<crate::search::SearchResults> {
-        self.search_engine.scan_search_with_filter(query, filter)
     }
 }
 
@@ -741,5 +702,47 @@ mod freshness_tests {
         assert!(runtime.workspace_probe_pending());
         let repaired = runtime.search(request(QueryFreshness::Reconciled)).unwrap();
         assert_eq!(repaired.results.searches_with_match, 1);
+    }
+
+    #[test]
+    fn published_query_keeps_the_overlay_until_its_retraction_is_published() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = setup(&temp);
+        let tracked = runtime.build_config.repo_path.join("base.rs");
+        fs::write(&tracked, "UNOBSERVED_TOKEN\n").unwrap();
+        let initial_plan = runtime.plan_overlay_full_rebuild_from_worktree().unwrap();
+        runtime.apply_overlay_write_plan(initial_plan).unwrap();
+        assert_eq!(
+            runtime
+                .search(request(QueryFreshness::Published))
+                .unwrap()
+                .results
+                .searches_with_match,
+            1
+        );
+
+        fs::write(&tracked, "BASE_TOKEN\n").unwrap();
+        let retraction = runtime
+            .plan_overlay_update_from_incremental_probe()
+            .unwrap()
+            .expect("restoring a file should produce a retraction plan");
+        let progress_before_publication = runtime.workspace_progress_snapshot();
+        assert!(
+            progress_before_publication.published_revision
+                < progress_before_publication.reconciled_revision
+        );
+
+        let published = runtime.search(request(QueryFreshness::Published)).unwrap();
+        assert_eq!(published.results.searches_with_match, 1);
+
+        runtime.apply_overlay_write_plan(retraction).unwrap();
+        assert_eq!(
+            runtime
+                .search(request(QueryFreshness::Published))
+                .unwrap()
+                .results
+                .searches_with_match,
+            0
+        );
     }
 }

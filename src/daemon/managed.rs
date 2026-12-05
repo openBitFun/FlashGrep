@@ -91,43 +91,32 @@ impl ManagedDaemonClient {
         let params = normalize_ensure_params(params)?;
         let state_file = daemon_state_file_path(&params)?;
         let lock_file = daemon_start_lock_file_path(&state_file);
-        if let Ok(repo) = self.try_ensure_repo(&state_file, &params) {
-            return Ok(repo);
+        if let Some(state) = self.healthy_daemon_state(&state_file) {
+            return Self::ensure_repo_on_daemon(state.addr, &params);
         }
 
         let started = Instant::now();
         loop {
-            if let Ok(repo) = self.try_ensure_repo(&state_file, &params) {
-                return Ok(repo);
+            if let Some(state) = self.healthy_daemon_state(&state_file) {
+                return Self::ensure_repo_on_daemon(state.addr, &params);
             }
 
             if let Some(_guard) =
                 Self::try_acquire_startup_lock(&lock_file, MIN_STALE_STARTUP_LOCK_AGE)?
             {
-                if let Ok(repo) = self.try_ensure_repo(&state_file, &params) {
-                    return Ok(repo);
+                if let Some(state) = self.healthy_daemon_state(&state_file) {
+                    return Self::ensure_repo_on_daemon(state.addr, &params);
                 }
                 self.spawn_daemon(&state_file)?;
                 loop {
-                    match self.try_ensure_repo(&state_file, &params) {
-                        Ok(repo) => return Ok(repo),
-                        Err(error) if started.elapsed() < self.start_timeout => {
-                            let _ = error;
-                            std::thread::sleep(self.retry_interval);
-                        }
-                        Err(error) => return Err(error),
+                    if let Some(state) = self.healthy_daemon_state(&state_file) {
+                        return Self::ensure_repo_on_daemon(state.addr, &params);
                     }
+                    self.wait_or_timeout(started, "ensure")?;
                 }
             }
 
-            match self.try_ensure_repo(&state_file, &params) {
-                Ok(repo) => return Ok(repo),
-                Err(error) if started.elapsed() < self.start_timeout => {
-                    let _ = error;
-                    std::thread::sleep(self.retry_interval);
-                }
-                Err(error) => return Err(error),
-            }
+            self.wait_or_timeout(started, "ensure")?;
         }
     }
 
@@ -135,43 +124,32 @@ impl ManagedDaemonClient {
         let params = normalize_open_params(params)?;
         let state_file = daemon_state_file_path_from_open(&params)?;
         let lock_file = daemon_start_lock_file_path(&state_file);
-        if let Ok(repo) = self.try_open_repo(&state_file, &params) {
-            return Ok(repo);
+        if let Some(state) = self.healthy_daemon_state(&state_file) {
+            return Self::open_repo_on_daemon(state.addr, &params);
         }
 
         let started = Instant::now();
         loop {
-            if let Ok(repo) = self.try_open_repo(&state_file, &params) {
-                return Ok(repo);
+            if let Some(state) = self.healthy_daemon_state(&state_file) {
+                return Self::open_repo_on_daemon(state.addr, &params);
             }
 
             if let Some(_guard) =
                 Self::try_acquire_startup_lock(&lock_file, MIN_STALE_STARTUP_LOCK_AGE)?
             {
-                if let Ok(repo) = self.try_open_repo(&state_file, &params) {
-                    return Ok(repo);
+                if let Some(state) = self.healthy_daemon_state(&state_file) {
+                    return Self::open_repo_on_daemon(state.addr, &params);
                 }
                 self.spawn_daemon(&state_file)?;
                 loop {
-                    match self.try_open_repo(&state_file, &params) {
-                        Ok(repo) => return Ok(repo),
-                        Err(error) if started.elapsed() < self.start_timeout => {
-                            let _ = error;
-                            std::thread::sleep(self.retry_interval);
-                        }
-                        Err(error) => return Err(error),
+                    if let Some(state) = self.healthy_daemon_state(&state_file) {
+                        return Self::open_repo_on_daemon(state.addr, &params);
                     }
+                    self.wait_or_timeout(started, "open")?;
                 }
             }
 
-            match self.try_open_repo(&state_file, &params) {
-                Ok(repo) => return Ok(repo),
-                Err(error) if started.elapsed() < self.start_timeout => {
-                    let _ = error;
-                    std::thread::sleep(self.retry_interval);
-                }
-                Err(error) => return Err(error),
-            }
+            self.wait_or_timeout(started, "open")?;
         }
     }
 
@@ -189,17 +167,15 @@ impl ManagedDaemonClient {
         client.glob(params)
     }
 
-    fn try_ensure_repo(&self, state_file: &Path, params: &EnsureRepoParams) -> Result<EnsuredRepo> {
-        let state = read_state_file(state_file)?;
-        self.ensure_daemon_healthy(&state.addr)?;
-        let client = DaemonClient::new(state.addr.clone());
+    fn ensure_repo_on_daemon(addr: String, params: &EnsureRepoParams) -> Result<EnsuredRepo> {
+        let client = DaemonClient::new(addr.clone());
         match client.ensure_repo(params.clone())? {
             Response::RepoEnsured {
                 repo_id,
                 status,
                 indexed_docs,
             } => Ok(EnsuredRepo {
-                addr: state.addr,
+                addr,
                 repo_id,
                 status,
                 indexed_docs,
@@ -210,13 +186,11 @@ impl ManagedDaemonClient {
         }
     }
 
-    fn try_open_repo(&self, state_file: &Path, params: &OpenRepoParams) -> Result<OpenedRepo> {
-        let state = read_state_file(state_file)?;
-        self.ensure_daemon_healthy(&state.addr)?;
-        let client = DaemonClient::new(state.addr.clone());
+    fn open_repo_on_daemon(addr: String, params: &OpenRepoParams) -> Result<OpenedRepo> {
+        let client = DaemonClient::new(addr.clone());
         match client.open_repo(params.clone())? {
             Response::RepoOpened { repo_id, status } => Ok(OpenedRepo {
-                addr: state.addr,
+                addr,
                 repo_id,
                 status,
             }),
@@ -224,6 +198,23 @@ impl ManagedDaemonClient {
                 "unexpected open_repo response: {other:?}"
             ))),
         }
+    }
+
+    fn healthy_daemon_state(&self, state_file: &Path) -> Option<super::server::DaemonStateFile> {
+        let state = read_state_file(state_file).ok()?;
+        self.ensure_daemon_healthy(&state.addr).ok()?;
+        Some(state)
+    }
+
+    fn wait_or_timeout(&self, started: Instant, operation: &str) -> Result<()> {
+        if started.elapsed() >= self.start_timeout {
+            return Err(AppError::Protocol(format!(
+                "managed daemon did not become healthy before {operation} timed out after {:?}",
+                self.start_timeout
+            )));
+        }
+        std::thread::sleep(self.retry_interval);
+        Ok(())
     }
 
     fn try_acquire_startup_lock(
@@ -380,7 +371,7 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::select_daemon_program;
+    use super::{select_daemon_program, ManagedDaemonClient};
 
     #[test]
     fn select_daemon_program_prefers_explicit_program() {
@@ -407,5 +398,88 @@ mod tests {
         let selected =
             select_daemon_program(None, None, Some(PathBuf::from("/tmp/current-flashgrep")));
         assert_eq!(selected, OsString::from("/tmp/current-flashgrep"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn healthy_daemon_repo_error_does_not_replace_the_daemon() {
+        use crate::daemon::{
+            protocol::{EnsureRepoParams, Request},
+            server::{read_state_file, ServerOptions},
+            DaemonClient,
+        };
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let temp = tempfile::tempdir().expect("temporary directory should be created");
+        let storage_root = temp.path().join("shared-index");
+        fs::create_dir_all(&storage_root).expect("storage root should be created");
+        let repo_path = temp.path().join("second-workspace");
+        fs::create_dir_all(&repo_path).expect("workspace should be created");
+        fs::write(storage_root.join("WORKSPACE_IDENTITY"), "first-workspace\n")
+            .expect("existing workspace identity should be written");
+        let state_file = storage_root.join("daemon-state.json");
+        let server = thread::spawn({
+            let state_file = state_file.clone();
+            move || {
+                crate::daemon::serve(ServerOptions {
+                    bind_addr: "127.0.0.1:0".into(),
+                    state_file: Some(state_file),
+                    stdio: false,
+                })
+                .expect("daemon server should run");
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let state = loop {
+            if let Ok(state) = read_state_file(&state_file) {
+                break state;
+            }
+            assert!(Instant::now() < deadline, "daemon state file should appear");
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        let spawn_marker = temp.path().join("unexpected-spawn");
+        let daemon_program = temp.path().join("daemon-starter.sh");
+        fs::write(
+            &daemon_program,
+            format!("#!/bin/sh\nprintf spawned > '{}'\n", spawn_marker.display()),
+        )
+        .expect("daemon starter should be written");
+        let mut permissions = fs::metadata(&daemon_program)
+            .expect("daemon starter metadata should be available")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&daemon_program, permissions)
+            .expect("daemon starter should be executable");
+
+        let result = ManagedDaemonClient::new()
+            .with_daemon_program(daemon_program.into_os_string())
+            .with_start_timeout(Duration::from_millis(100))
+            .with_retry_interval(Duration::from_millis(5))
+            .ensure_repo(EnsureRepoParams {
+                repo_path,
+                storage_root: Some(storage_root),
+                config: Default::default(),
+                refresh: Default::default(),
+            });
+        let state_after_request = read_state_file(&state_file).ok();
+        let replacement_was_spawned = spawn_marker.exists();
+        let client = DaemonClient::new(state.addr.clone());
+        client
+            .send(Request::Shutdown)
+            .expect("original daemon should still accept shutdown");
+        server.join().expect("daemon server should stop");
+
+        let error = result.expect_err("workspace ownership conflict should be returned");
+        assert!(error.to_string().contains("already assigned"));
+        assert!(!replacement_was_spawned);
+        assert!(state_after_request
+            .is_some_and(|current| { current.addr == state.addr && current.pid == state.pid }));
     }
 }

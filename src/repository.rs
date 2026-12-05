@@ -67,3 +67,22 @@ impl Repository {
         Ok(self.snapshot.search(&query)?.flattened_line_matches())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Repository;
+
+    #[test]
+    fn regex_repetition_search_keeps_all_real_matches_as_candidates() {
+        let temp = tempfile::tempdir().expect("temporary directory should be created");
+        std::fs::write(temp.path().join("sample.txt"), "foooooobar\n")
+            .expect("sample file should be written");
+        let repository = Repository::open(temp.path()).expect("repository should open");
+
+        let matches = repository
+            .search("foo+bar")
+            .expect("regular expression should search");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].line_number, 1);
+    }
+}

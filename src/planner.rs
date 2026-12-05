@@ -52,6 +52,36 @@ pub fn plan(pattern: &str) -> Result<QueryPlan> {
     })
 }
 
+/// ASCII s and k also match long s and the Kelvin sign under Unicode simple
+/// folding. Only the remaining ASCII characters can use ASCII-folded postings.
+pub(crate) fn ascii_fold_is_exact(ch: char) -> bool {
+    ch.is_ascii() && !matches!(ch, 's' | 'S' | 'k' | 'K')
+}
+
+pub(crate) fn plan_query(config: &crate::config::QueryConfig) -> Result<QueryPlan> {
+    let mut plan = plan(&config.planning_pattern())?;
+    if config.case_insensitive {
+        for branch in &mut plan.branches {
+            branch.literals = branch
+                .literals
+                .iter()
+                .flat_map(|literal| literal.split(|ch| !ascii_fold_is_exact(ch)))
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        if plan
+            .branches
+            .iter()
+            .any(|branch| branch.literals.is_empty())
+        {
+            plan.branches.clear();
+            plan.fallback_to_scan = true;
+        }
+    }
+    Ok(plan)
+}
+
 #[derive(Debug, Clone)]
 struct Extracted {
     branches: Vec<Vec<Part>>,
@@ -126,25 +156,20 @@ fn extract_pure_literal(hir: &Hir) -> Option<String> {
 
 fn extract_repetition(repetition: &Repetition) -> Result<Extracted> {
     if repetition.min == 0 {
-        let repeated = extract(&repetition.sub)?;
-        if repeated.overflow {
-            return Ok(repeated);
-        }
-        let mut branches = Vec::with_capacity(repeated.branches.len() + 1);
-        branches.push(Vec::new());
-        branches.extend(repeated.branches);
-        if branches.len() > BRANCH_LIMIT {
-            return Ok(Extracted {
-                branches: Vec::new(),
-                overflow: true,
-            });
-        }
         return Ok(Extracted {
-            branches,
+            branches: vec![vec![Part::Gap]],
             overflow: false,
         });
     }
-    extract(&repetition.sub)
+    let mut required = extract(&repetition.sub)?;
+    // The first repetition is mandatory. More copies can separate it from
+    // the following literal, including for a fixed count greater than one.
+    if repetition.max != Some(1) {
+        for branch in &mut required.branches {
+            branch.push(Part::Gap);
+        }
+    }
+    Ok(required)
 }
 
 fn extract_concat(hirs: &[Hir]) -> Result<Extracted> {
@@ -292,6 +317,20 @@ impl QueryBranch {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::plan;
+
+    #[test]
+    fn required_repetitions_keep_separate_required_literals() {
+        for pattern in ["foo+bar", "foo{2}bar", "(foo){2,4}bar"] {
+            let plan = plan(pattern).expect("pattern should plan");
+            assert_eq!(plan.branches[0].literals, vec!["foo", "bar"]);
+        }
+    }
+
+    #[test]
+    fn optional_repetitions_do_not_contribute_required_literals() {
+        let plan = plan("foo*bar").expect("pattern should plan");
+        assert_eq!(plan.branches[0].literals, vec!["fo", "bar"]);
+    }
 
     #[test]
     fn plan_extracts_literals_from_concat() {

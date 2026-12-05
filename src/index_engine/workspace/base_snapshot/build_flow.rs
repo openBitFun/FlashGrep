@@ -285,7 +285,11 @@ fn build_or_reuse_base_snapshot_shard(
         });
     }
 
-    let segment_id = base_snapshot_segment_id(shard.shard_id, &shard.fingerprint);
+    let segment_id = base_snapshot_segment_id(
+        shard.shard_id,
+        &shard.fingerprint,
+        &base_snapshot_config_fingerprint(build_config),
+    );
     let Some(segment_ref) = build_base_snapshot_segment(
         index_root,
         build_config,
@@ -501,8 +505,14 @@ pub(super) fn check_cancel(should_cancel: &mut impl FnMut() -> bool) -> Result<(
 
 fn merge_directory_contents(source: &Path, destination: &Path) -> Result<()> {
     fs::create_dir_all(destination)?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
+    let mut entries = fs::read_dir(source)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    let mut current_manifest = None;
+    for entry in entries {
+        if entry.file_name() == "CURRENT_MANIFEST" {
+            current_manifest = Some(entry.path());
+            continue;
+        }
         let source_path = entry.path();
         let destination_path = destination.join(entry.file_name());
         if source_path.is_dir() {
@@ -514,14 +524,132 @@ fn merge_directory_contents(source: &Path, destination: &Path) -> Result<()> {
             }
             continue;
         }
-
-        if destination_path.exists() {
-            fs::remove_file(&destination_path)?;
-        } else if let Some(parent) = destination_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&source_path, &destination_path)?;
-        fs::remove_file(&source_path)?;
+        let replace = matches!(
+            entry.file_name().to_str(),
+            Some("BASE_SNAPSHOT_KEY" | "BASE_SNAPSHOT_META.json")
+        );
+        merge_file(&source_path, &destination_path, replace)?;
+    }
+    if let Some(source_path) = current_manifest {
+        merge_file(&source_path, &destination.join("CURRENT_MANIFEST"), true)?;
     }
     Ok(())
+}
+
+fn merge_file(source: &Path, destination: &Path, replace: bool) -> Result<()> {
+    if destination.exists() && !replace {
+        if fs::read(source)? != fs::read(destination)? {
+            return Err(AppError::InvalidIndex(format!(
+                "immutable base snapshot artifact collision at {}",
+                destination.display()
+            )));
+        }
+        fs::remove_file(source)?;
+        return Ok(());
+    }
+
+    let parent = destination.parent().ok_or_else(|| {
+        AppError::InvalidIndex(format!(
+            "base snapshot artifact has no parent: {}",
+            destination.display()
+        ))
+    })?;
+    fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        destination
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy(),
+        std::process::id(),
+        now_unix_nanos()
+    ));
+    fs::copy(source, &temporary)?;
+    crate::fs_atomic::replace_file(&temporary, destination)?;
+    fs::remove_file(source)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::publish_staged_base_snapshot;
+    use crate::config::BuildConfig;
+    use std::fs;
+
+    #[test]
+    fn failed_merge_keeps_the_previous_manifest_active() {
+        let temp = tempfile::tempdir().expect("temporary directory should be created");
+        let config = BuildConfig {
+            storage_root: temp.path().join("index"),
+            ..BuildConfig::default()
+        };
+        let final_root = config.storage_root.join("base-snapshot");
+        let staged_root = config.storage_root.join("base-snapshot.build-test");
+        fs::create_dir_all(final_root.join("segments/segment-a"))
+            .expect("old segment directory should be created");
+        fs::create_dir_all(staged_root.join("segments/segment-a"))
+            .expect("staged segment directory should be created");
+        fs::create_dir_all(staged_root.join("manifests"))
+            .expect("staged manifests directory should be created");
+        fs::write(final_root.join("CURRENT_MANIFEST"), "old.json\n")
+            .expect("old manifest pointer should be written");
+        fs::write(final_root.join("segments/segment-a/data"), "old segment")
+            .expect("old segment should be written");
+        fs::write(staged_root.join("CURRENT_MANIFEST"), "new.json\n")
+            .expect("staged manifest pointer should be written");
+        fs::write(staged_root.join("manifests/new.json"), "new manifest")
+            .expect("staged manifest should be written");
+        fs::write(
+            staged_root.join("segments/segment-a/data"),
+            "different segment",
+        )
+        .expect("conflicting segment should be written");
+
+        assert!(publish_staged_base_snapshot(&config, &staged_root).is_err());
+        assert_eq!(
+            fs::read_to_string(final_root.join("CURRENT_MANIFEST"))
+                .expect("previous manifest pointer should remain readable"),
+            "old.json\n"
+        );
+        assert_eq!(
+            fs::read_to_string(final_root.join("segments/segment-a/data"))
+                .expect("previous segment should remain readable"),
+            "old segment"
+        );
+    }
+
+    #[test]
+    fn merge_activates_manifest_after_installing_its_dependencies() {
+        let temp = tempfile::tempdir().expect("temporary directory should be created");
+        let config = BuildConfig {
+            storage_root: temp.path().join("index"),
+            ..BuildConfig::default()
+        };
+        let final_root = config.storage_root.join("base-snapshot");
+        let staged_root = config.storage_root.join("base-snapshot.build-test");
+        fs::create_dir_all(&final_root)
+            .expect("existing base snapshot directory should be created");
+        fs::create_dir_all(staged_root.join("manifests"))
+            .expect("staged manifests directory should be created");
+        fs::create_dir_all(staged_root.join("segments/segment-a"))
+            .expect("staged segment directory should be created");
+        fs::write(staged_root.join("CURRENT_MANIFEST"), "new.json\n")
+            .expect("staged manifest pointer should be written");
+        fs::write(staged_root.join("manifests/new.json"), "new manifest")
+            .expect("staged manifest should be written");
+        fs::write(staged_root.join("segments/segment-a/data"), "new segment")
+            .expect("staged segment should be written");
+
+        publish_staged_base_snapshot(&config, &staged_root)
+            .expect("staged base snapshot should publish");
+        let pointer = fs::read_to_string(final_root.join("CURRENT_MANIFEST"))
+            .expect("manifest pointer should be installed");
+        assert_eq!(pointer, "new.json\n");
+        assert!(final_root.join("manifests").join(pointer.trim()).exists());
+        assert_eq!(
+            fs::read_to_string(final_root.join("segments/segment-a/data"))
+                .expect("segment should be installed"),
+            "new segment"
+        );
+    }
 }

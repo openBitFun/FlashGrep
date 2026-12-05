@@ -1,5 +1,7 @@
 use std::{
     collections::HashMap,
+    fs::{self, File, OpenOptions},
+    io::Write,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -14,6 +16,7 @@ use crate::{
     error::{AppError, Result},
     index_engine::WorkspaceSearchView,
     index_engine::{
+        manifest::ManifestStore,
         workspace::{
             WorkspaceOverlayIngestBatch, WorkspaceOverlayMergeEvent, WorkspaceOverlayPublication,
             WorkspaceOverlayPublishPolicy, WorkspaceOverlayRuntimeStats,
@@ -23,7 +26,6 @@ use crate::{
     path_filter::PathFilterArgs,
     progress::IndexProgressPhase,
     search::SearchResults,
-    search_engine::SearchEngine,
 };
 
 use super::{
@@ -242,6 +244,7 @@ pub struct GlobResponse {
 
 pub struct RepoManager {
     repos: Mutex<HashMap<String, Arc<RepoRuntime>>>,
+    repo_open_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     next_task_id: AtomicU64,
     notifier: Arc<dyn Fn(ServiceNotificationEvent) + Send + Sync>,
 }
@@ -255,6 +258,7 @@ impl RepoManager {
     pub fn with_notifier(notifier: Arc<dyn Fn(ServiceNotificationEvent) + Send + Sync>) -> Self {
         Self {
             repos: Mutex::new(HashMap::new()),
+            repo_open_locks: Mutex::new(HashMap::new()),
             next_task_id: AtomicU64::new(0),
             notifier,
         }
@@ -265,16 +269,58 @@ impl RepoManager {
         if build_config.git_mode == crate::config::GitMode::Auto {
             crate::gitignore::ensure_storage_root_ignored(&build_config)?;
         }
+        claim_workspace_storage_root(&build_config)?;
         let repo_id = build_config.repo_path.to_string_lossy().into_owned();
+        self.with_repo_open_lock(&repo_id, || {
+            self.open_repo_locked(repo_id.clone(), build_config, request.refresh_policy)
+        })
+    }
+
+    fn with_repo_open_lock<T>(
+        &self,
+        repo_id: &str,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let open_lock = {
+            let mut locks = self
+                .repo_open_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                locks
+                    .entry(repo_id.to_owned())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let result = {
+            let _guard = open_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            operation()
+        };
+        let mut locks = self
+            .repo_open_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Arc::strong_count(&open_lock) == 2 {
+            locks.remove(repo_id);
+        }
+        result
+    }
+
+    fn open_repo_locked(
+        &self,
+        repo_id: String,
+        build_config: BuildConfig,
+        refresh_policy: RepoRefreshPolicy,
+    ) -> Result<RepoStatus> {
         let (existing_runtime, stale_runtime) = {
             let mut repos = match self.repos.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
             match repos.get(&repo_id) {
-                Some(existing)
-                    if existing.matches_open_request(&build_config, &request.refresh_policy) =>
-                {
+                Some(existing) if existing.matches_open_request(&build_config, &refresh_policy) => {
                     (Some(Arc::clone(existing)), None)
                 }
                 Some(_) => (None, repos.remove(&repo_id)),
@@ -295,24 +341,13 @@ impl RepoManager {
             runtime.shutdown();
         }
 
-        let runtime = {
-            let mut repos = match self.repos.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            let runtime = Arc::new(RepoRuntime::new(
-                repo_id.clone(),
-                build_config,
-                request.refresh_policy,
-                Arc::clone(&self.notifier),
-            )?);
-            runtime.install_self_handle(Arc::downgrade(&runtime));
-            RepoRuntime::start_maintenance_worker(&runtime);
-            RepoRuntime::start_workspace_watcher(&runtime);
-            repos.insert(repo_id, Arc::clone(&runtime));
-            runtime
-        };
-
+        let runtime = Arc::new(RepoRuntime::new(
+            repo_id.clone(),
+            build_config,
+            refresh_policy,
+            Arc::clone(&self.notifier),
+        )?);
+        runtime.install_self_handle(Arc::downgrade(&runtime));
         runtime.bootstrap_from_existing_snapshot()?;
         if runtime.status_snapshot().snapshot_key.is_some() {
             // Opening restores the persisted overlay only. The authoritative
@@ -327,6 +362,17 @@ impl RepoManager {
                     "initial workspace restore failed: {error}"
                 )),
             }
+        }
+        {
+            let mut repos = self
+                .repos
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            repos.insert(repo_id, Arc::clone(&runtime));
+        }
+        RepoRuntime::start_maintenance_worker(&runtime);
+        RepoRuntime::start_workspace_watcher(&runtime);
+        if runtime.status_snapshot().snapshot_key.is_some() {
             runtime.schedule_workspace_probe(std::time::Duration::from_millis(0));
         } else {
             runtime.schedule_workspace_probe(runtime.workspace_probe_interval());
@@ -597,6 +643,201 @@ impl RepoManager {
     }
 }
 
+fn claim_workspace_storage_root(build_config: &BuildConfig) -> Result<()> {
+    fs::create_dir_all(&build_config.storage_root)?;
+    let lock_path = build_config.storage_root.join("WORKSPACE_IDENTITY.lock");
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    lock_file.lock()?;
+
+    let identity_path = build_config.storage_root.join("WORKSPACE_IDENTITY");
+    let expected = build_config.repo_path.to_string_lossy().into_owned();
+    match fs::read_to_string(&identity_path) {
+        Ok(actual) if actual.trim_end_matches(['\r', '\n']) == expected => return Ok(()),
+        Ok(actual) => {
+            return Err(AppError::Protocol(format!(
+                "storage root {} is already assigned to workspace {}",
+                build_config.storage_root.display(),
+                actual.trim()
+            )))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let index_root = WorkspaceBaseSnapshotIndex::index_root(build_config);
+    let manifest =
+        crate::index_engine::manifest::FileManifestStore::open(&index_root)?.load_current()?;
+    let existing_root = match manifest.source.as_ref() {
+        Some(
+            crate::index_engine::manifest::ManifestSource::GitBase { repo_root, .. }
+            | crate::index_engine::manifest::ManifestSource::FilesystemBase { repo_root, .. },
+        ) => Some(repo_root.as_str()),
+        _ => None,
+    };
+    if let Some(existing_root) = existing_root.filter(|root| *root != expected) {
+        return Err(AppError::Protocol(format!(
+            "storage root {} contains an index for workspace {}",
+            build_config.storage_root.display(),
+            existing_root
+        )));
+    }
+
+    let temporary_path = build_config.storage_root.join("WORKSPACE_IDENTITY.tmp");
+    let mut temporary_file = File::create(&temporary_path)?;
+    writeln!(temporary_file, "{expected}")?;
+    temporary_file.sync_all()?;
+    crate::fs_atomic::replace_file(&temporary_path, &identity_path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod architecture_regression_tests {
+    use super::{claim_workspace_storage_root, BuildConfig, RepoManager};
+    use crate::index_engine::{
+        manifest::{Manifest, ManifestSource, ManifestStore},
+        WorkspaceBaseSnapshotIndex,
+    };
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    #[test]
+    fn storage_root_rejects_a_second_workspace_identity() {
+        let temp = tempfile::tempdir().expect("temporary directory should be created");
+        let storage_root = temp.path().join("shared-index");
+        let first = BuildConfig {
+            repo_path: temp.path().join("first"),
+            storage_root: storage_root.clone(),
+            ..BuildConfig::default()
+        };
+        let second = BuildConfig {
+            repo_path: temp.path().join("second"),
+            storage_root,
+            ..BuildConfig::default()
+        };
+        fs::create_dir_all(&first.repo_path).expect("first workspace should be created");
+        fs::create_dir_all(&second.repo_path).expect("second workspace should be created");
+
+        claim_workspace_storage_root(&first).expect("first workspace should claim the root");
+        claim_workspace_storage_root(&first).expect("same workspace should reuse the root");
+        assert!(claim_workspace_storage_root(&second).is_err());
+    }
+
+    #[test]
+    fn storage_root_migrates_legacy_manifest_identity_before_reuse() {
+        let temp = tempfile::tempdir().expect("temporary directory should be created");
+        let storage_root = temp.path().join("shared-index");
+        let first = BuildConfig {
+            repo_path: temp.path().join("first"),
+            storage_root: storage_root.clone(),
+            ..BuildConfig::default()
+        };
+        let second = BuildConfig {
+            repo_path: temp.path().join("second"),
+            storage_root,
+            ..BuildConfig::default()
+        };
+        fs::create_dir_all(&first.repo_path).expect("first workspace should be created");
+        fs::create_dir_all(&second.repo_path).expect("second workspace should be created");
+        let index_root = WorkspaceBaseSnapshotIndex::index_root(&first);
+        let store = crate::index_engine::manifest::FileManifestStore::open(&index_root)
+            .expect("legacy manifest store should open");
+        store
+            .publish(&Manifest {
+                source: Some(ManifestSource::FilesystemBase {
+                    snapshot_key: "snapshot".into(),
+                    config_fingerprint: "config".into(),
+                    repo_root: first.repo_path.to_string_lossy().into_owned(),
+                    document_count: 0,
+                }),
+                ..Default::default()
+            })
+            .expect("legacy manifest should publish");
+
+        assert!(claim_workspace_storage_root(&second).is_err());
+        claim_workspace_storage_root(&first).expect("matching legacy workspace should migrate");
+        assert_eq!(
+            fs::read_to_string(first.storage_root.join("WORKSPACE_IDENTITY"))
+                .expect("migrated identity should be readable")
+                .trim(),
+            first.repo_path.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn concurrent_open_operations_for_one_repo_are_serialized() {
+        let manager = Arc::new(RepoManager::new());
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum_active = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(std::sync::Barrier::new(3));
+        let mut workers = Vec::new();
+
+        for _ in 0..2 {
+            let manager = Arc::clone(&manager);
+            let active = Arc::clone(&active);
+            let maximum_active = Arc::clone(&maximum_active);
+            let start = Arc::clone(&start);
+            workers.push(thread::spawn(move || {
+                start.wait();
+                manager
+                    .with_repo_open_lock("/workspace/repo", || {
+                        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        maximum_active.fetch_max(current, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(10));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        Ok::<_, crate::AppError>(())
+                    })
+                    .expect("serialized open operation should succeed");
+            }));
+        }
+        start.wait();
+        for worker in workers {
+            worker.join().expect("open worker should complete");
+        }
+
+        assert_eq!(maximum_active.load(Ordering::SeqCst), 1);
+        assert!(manager
+            .repo_open_locks
+            .lock()
+            .expect("open lock registry should be available")
+            .is_empty());
+    }
+
+    #[test]
+    fn storage_identity_path_is_stable_for_normalized_workspaces() {
+        let temp = tempfile::tempdir().expect("temporary directory should be created");
+        let repo_path = temp.path().join("repo");
+        fs::create_dir_all(&repo_path).expect("workspace should be created");
+        let config = BuildConfig {
+            repo_path: PathBuf::from(&repo_path),
+            storage_root: temp.path().join("index"),
+            ..BuildConfig::default()
+        }
+        .normalized()
+        .expect("workspace config should normalize");
+
+        claim_workspace_storage_root(&config).expect("normalized workspace should claim root");
+        assert_eq!(
+            fs::read_to_string(config.storage_root.join("WORKSPACE_IDENTITY"))
+                .expect("workspace identity should be readable")
+                .trim(),
+            config.repo_path.to_string_lossy()
+        );
+    }
+}
+
 impl Drop for RepoManager {
     fn drop(&mut self) {
         self.shutdown_all();
@@ -607,7 +848,6 @@ struct RepoRuntime {
     repo_id: String,
     overlay_repo_id: RepoId,
     build_config: BuildConfig,
-    search_engine: SearchEngine,
     workspace_search_view: WorkspaceSearchView,
     base_snapshot_engine: Arc<Mutex<Option<WorkspaceBaseSnapshotIndex>>>,
     cached_base_snapshot_reader: Mutex<Option<crate::index_engine::IndexSnapshotReader>>,
@@ -738,12 +978,10 @@ impl RepoRuntime {
         }
         let dirty_catalog_path = dirty_catalog::dirty_catalog_path(&build_config.storage_root);
         let workspace_search_view = WorkspaceSearchView::open(build_config.clone())?;
-        let search_engine = SearchEngine::new(build_config.clone());
         Ok(Self {
             overlay_repo_id: RepoId(repo_id.clone()),
             repo_id,
             build_config,
-            search_engine,
             workspace_search_view,
             base_snapshot_engine: Arc::new(Mutex::new(None)),
             cached_base_snapshot_reader: Mutex::new(None),

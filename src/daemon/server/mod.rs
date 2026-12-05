@@ -46,6 +46,8 @@ pub fn serve(options: ServerOptions) -> Result<()> {
     }
     let state_guard = StateFileGuard {
         path: options.state_file.clone(),
+        addr: local_addr.to_string(),
+        pid: std::process::id(),
     };
     println!("flashgrep daemon listening on {local_addr}");
 
@@ -187,6 +189,8 @@ pub struct DaemonStateFile {
 
 struct StateFileGuard {
     path: Option<PathBuf>,
+    addr: String,
+    pid: u32,
 }
 
 impl Drop for StateFileGuard {
@@ -194,7 +198,13 @@ impl Drop for StateFileGuard {
         let Some(path) = self.path.as_deref() else {
             return;
         };
-        let _ = fs::remove_file(path);
+        let is_owned = fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<DaemonStateFile>(&bytes).ok())
+            .is_some_and(|state| state.pid == self.pid && state.addr == self.addr);
+        if is_owned {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 

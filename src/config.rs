@@ -161,6 +161,33 @@ pub struct QueryConfig {
 }
 
 impl QueryConfig {
+    pub(crate) fn planning_pattern(&self) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+
+        let patterns = if self.patterns.is_empty() {
+            std::slice::from_ref(&self.regex_pattern)
+        } else {
+            &self.patterns
+        };
+        let as_regex = |pattern: &str| {
+            if self.fixed_strings {
+                regex::escape(pattern)
+            } else {
+                pattern.to_owned()
+            }
+        };
+        match patterns {
+            [one] if !self.fixed_strings => Cow::Borrowed(one),
+            [one] => Cow::Owned(as_regex(one)),
+            many => Cow::Owned(
+                many.iter()
+                    .map(|pattern| format!("(?:{})", as_regex(pattern)))
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            ),
+        }
+    }
+
     pub fn effective_global_max_results(&self) -> Option<usize> {
         match self.global_max_results {
             Some(limit) => (limit > 0).then_some(limit),

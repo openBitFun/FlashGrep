@@ -122,8 +122,14 @@ pub(super) fn partition_base_snapshot_shards(
         .collect()
 }
 
-pub(super) fn base_snapshot_segment_id(shard_id: u32, fingerprint: &str) -> SegmentId {
-    SegmentId(format!("seg-base-{shard_id:04}-{fingerprint}"))
+pub(super) fn base_snapshot_segment_id(
+    shard_id: u32,
+    fingerprint: &str,
+    config_fingerprint: &str,
+) -> SegmentId {
+    SegmentId(format!(
+        "seg-base-{config_fingerprint}-{shard_id:04}-{fingerprint}"
+    ))
 }
 
 pub(super) fn resolve_base_snapshot_build(

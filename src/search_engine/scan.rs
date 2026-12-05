@@ -4,7 +4,7 @@ use crate::{
     config::{BuildConfig, QueryConfig},
     error::{AppError, Result},
     files::{is_text_file, RepositoryFile, ScanOptions},
-    planner::plan,
+    planner::plan_query,
     query_runtime::{
         build_matcher, requires_multiline_verification, verify_candidate_sources_with_resolver,
         CountVerifyKind, CountVerifyPlan, LinePrefilter, PureLiteralMatcher, VerifyCandidateSource,
@@ -32,7 +32,7 @@ pub(crate) fn search_documents(
     let docs = repository_docs(documents)?;
     let candidate_ids = docs.iter().map(|doc| doc.doc_id).collect::<Vec<_>>();
     let multiline_verifier = requires_multiline_verification(config)?;
-    let query_plan = plan(&config.regex_pattern)?;
+    let query_plan = plan_query(config)?;
     let line_prefilter = (!multiline_verifier)
         .then(|| LinePrefilter::compile(config, &query_plan))
         .flatten();

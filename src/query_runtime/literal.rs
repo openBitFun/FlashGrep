@@ -30,7 +30,11 @@ impl PureLiteralMatcher {
         let Some(literals) = collect_pure_literals(config)? else {
             return Ok(None);
         };
-        if config.case_insensitive && !literals.iter().all(|literal| literal.is_ascii()) {
+        if config.case_insensitive
+            && !literals
+                .iter()
+                .all(|literal| literal.chars().all(crate::planner::ascii_fold_is_exact))
+        {
             return Ok(None);
         }
 

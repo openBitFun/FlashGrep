@@ -101,7 +101,7 @@ impl LiteralPrefilter {
         if self.case_insensitive {
             match std::str::from_utf8(bytes) {
                 Ok(text) => self.text_may_match(text),
-                Err(_) => false,
+                Err(_) => true,
             }
         } else {
             self.any_branch_matches_bytes(bytes)
@@ -194,7 +194,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{LinePrefilter, LiteralPrefilter};
-    use crate::{config::QueryConfig, planner::QueryPlan};
+    use crate::{config::QueryConfig, planner::QueryPlan, search::SearchMode};
 
     #[test]
     fn literal_prefilter_supports_single_literal_branches() {
@@ -240,5 +240,27 @@ mod tests {
             &plan,
         );
         assert!(prefilter.is_none());
+    }
+
+    #[test]
+    fn case_insensitive_ascii_literal_keeps_unicode_fold_matches_as_candidates() {
+        let config = QueryConfig {
+            regex_pattern: "sample".into(),
+            patterns: vec!["sample".into()],
+            case_insensitive: true,
+            search_mode: SearchMode::LineMatches,
+            ..QueryConfig::default()
+        };
+        let plan = crate::planner::plan_query(&config).expect("query should plan");
+        assert_eq!(plan.branches[0].literals, vec!["ample"]);
+        let prefilter = LinePrefilter::compile(&config, &plan).expect("prefilter should compile");
+        assert!(prefilter
+            .find_candidate_line("ſample\n".as_bytes(), b'\n')
+            .is_some());
+        assert!(
+            crate::query_runtime::PureLiteralMatcher::compile(&config, false)
+                .expect("literal matcher should compile")
+                .is_none()
+        );
     }
 }

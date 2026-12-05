@@ -811,6 +811,13 @@ fn glob_lists_paths_without_requiring_index_and_respects_scope_filters() {
     )
     .expect("write should succeed");
     init_git_repo(&repo_path);
+    assert!(std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo_path)
+        .args(["add", "-f", "ignored.rs"])
+        .status()
+        .expect("force-adding ignored file should succeed")
+        .success());
     git_commit_all(&repo_path, "initial");
 
     let (repo_id, _) = open_repo(&service, repo_path.clone());
@@ -831,6 +838,10 @@ fn glob_lists_paths_without_requiring_index_and_respects_scope_filters() {
             assert_eq!(
                 paths,
                 vec![
+                    fs::canonicalize(repo_path.join("ignored.rs"))
+                        .expect("ignored tracked path should canonicalize")
+                        .to_string_lossy()
+                        .into_owned(),
                     src.to_string_lossy().into_owned(),
                     test.to_string_lossy().into_owned()
                 ]
