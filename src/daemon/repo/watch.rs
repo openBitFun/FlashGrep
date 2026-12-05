@@ -273,11 +273,26 @@ impl RepoRuntime {
     }
 
     pub(super) fn enqueue_workspace_events(&self, paths: Vec<PathBuf>, scope: WorkspaceProbeScope) {
+        self.buffer_workspace_events(paths, scope, None);
+    }
+
+    pub(super) fn requeue_workspace_paths(&self, paths: Vec<PathBuf>, revision: u64) {
+        self.buffer_workspace_events(paths, WorkspaceProbeScope::RetryPaths, Some(revision));
+    }
+
+    fn buffer_workspace_events(
+        &self,
+        paths: Vec<PathBuf>,
+        scope: WorkspaceProbeScope,
+        revision: Option<u64>,
+    ) {
         let mut buffer = match self.workspace_event_buffer.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        buffer.revision = self.observe_workspace_revision();
+        buffer.revision = buffer
+            .revision
+            .max(revision.unwrap_or_else(|| self.observe_workspace_revision()));
         buffer.observed = true;
         if scope == WorkspaceProbeScope::Full {
             buffer.scope = scope;
@@ -309,7 +324,12 @@ impl RepoRuntime {
             .store(true, std::sync::atomic::Ordering::Release);
         drop(buffer);
         self.invalidate_glob_cache();
-        self.schedule_workspace_probe(super::maintenance::GIT_WORKSPACE_EVENT_RETRY_DELAY);
+        let delay = if scope == WorkspaceProbeScope::RetryPaths {
+            super::maintenance::LOCKED_PATH_RETRY_DELAY
+        } else {
+            super::maintenance::GIT_WORKSPACE_EVENT_RETRY_DELAY
+        };
+        self.schedule_workspace_probe(delay);
         self.emit_workspace_status_changed();
     }
 

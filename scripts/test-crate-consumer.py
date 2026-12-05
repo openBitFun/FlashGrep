@@ -43,16 +43,29 @@ with tempfile.TemporaryDirectory() as tmp:
         # Stream progress without flooding the Actions log with watcher events.
         tail = deque(maxlen=100)
         passed = None
+        running_workload = False
+        full_scans = 0
         with subprocess.Popen(command, cwd=consumer, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True, errors="replace") as test:
+                              stderr=subprocess.STDOUT, text=True, errors="replace",
+                              env={**os.environ, "FLASHGREP_LOG_FULL_SCANS": "1"}) as test:
             for line in test.stdout:
                 tail.append(line)
-                if line.startswith(("SOAK ", "   Compiling ", "test result:", "flashgrep[slow-workspace-scan]")) or "panicked at" in line:
+                if line.startswith("SOAK indexed "):
+                    running_workload = True
+                elif line.startswith("SOAK workload complete"):
+                    running_workload = False
+                elif running_workload and line.startswith("flashgrep[workspace-scan]") and (
+                    "scopes=None " in line or " files=200000 " in line
+                ):
+                    full_scans += 1
+                if line.startswith(("SOAK ", "   Compiling ", "test result:", "flashgrep[workspace-scan]")) or "panicked at" in line:
                     print(line, end="", flush=True)
                 if line.startswith("SOAK passed "):
                     passed = line.strip()
             if test.wait() or not passed:
                 raise SystemExit("".join(tail))
+        if full_scans:
+            raise SystemExit(f"{full_scans} full workspace scans during callback-driven edits")
         if summary := os.getenv("GITHUB_STEP_SUMMARY"):
             with open(summary, "a", encoding="utf-8") as report:
                 print(passed, file=report)

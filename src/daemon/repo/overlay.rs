@@ -556,7 +556,7 @@ mod publication_tests {
 
     #[cfg(windows)]
     #[test]
-    fn locked_workspace_file_retries_its_scope_before_full_recovery() {
+    fn locked_file_retains_its_published_version_while_other_events_publish() {
         use super::super::watch::WorkspaceProbeScope;
         use std::os::windows::fs::OpenOptionsExt;
         let temp = tempfile::tempdir().unwrap();
@@ -565,44 +565,48 @@ mod publication_tests {
         let locked = root.join("locked.rs");
         fs::write(&locked, "BASE").unwrap();
         runtime.build_base_snapshot().unwrap();
-        fs::write(&locked, "MODIFIED").unwrap();
-        let lock_file = || {
-            fs::OpenOptions::new()
-                .read(true)
-                .share_mode(0)
-                .open(&locked)
-                .unwrap()
-        };
-        let handle = lock_file();
+        fs::write(&locked, "FIRST").unwrap();
         runtime.enqueue_workspace_events(vec![locked.clone()], WorkspaceProbeScope::Paths);
-        assert!(runtime.probe_workspace_overlay_from_events().is_err());
+        runtime.probe_workspace_overlay_from_events().unwrap();
+        let published = runtime.workspace_progress_snapshot().published_revision;
+        fs::write(&locked, "NEXT").unwrap();
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
         let added = root.join("added.rs");
         fs::write(&added, "ADDED").unwrap();
-        runtime.enqueue_workspace_events(vec![added.clone()], WorkspaceProbeScope::Paths);
-        {
+        fs::write(root.join("unobserved.rs"), "NO EVENT").unwrap();
+        runtime.enqueue_workspace_events(
+            vec![locked.clone(), added.clone()],
+            WorkspaceProbeScope::Paths,
+        );
+        let observed = runtime.workspace_progress_snapshot().observed_revision;
+        for _ in 0..3 {
+            runtime.probe_workspace_overlay_from_events().unwrap();
+            let dirty = runtime.published_overlay_paths().unwrap();
+            assert!(dirty.modified.contains(locked.to_str().unwrap()));
+            assert_eq!(dirty.new.len(), 1);
+            assert!(dirty.new.contains(added.to_str().unwrap()));
+            let progress = runtime.workspace_progress_snapshot();
+            assert_eq!(progress.observed_revision, observed);
+            assert_eq!(progress.published_revision, published);
             let events = runtime.workspace_event_buffer.lock().unwrap();
             assert_eq!(events.scope, WorkspaceProbeScope::RetryPaths);
-            assert!(events.candidate_paths.contains(&locked));
-            assert!(events.candidate_paths.contains(&added));
+            assert_eq!(
+                events.candidate_paths,
+                std::collections::HashSet::from([locked.clone()])
+            );
         }
-        fs::write(root.join("unobserved.rs"), "NO EVENT").unwrap();
         drop(handle);
         runtime.probe_workspace_overlay_from_events().unwrap();
-        let dirty = runtime.dirty_catalog_visible_paths();
-        assert_eq!(dirty.modified.len(), 1);
-        assert_eq!(dirty.new.len(), 1);
-
-        let handle = lock_file();
-        runtime.enqueue_workspace_events(vec![locked], WorkspaceProbeScope::Paths);
-        assert!(runtime.probe_workspace_overlay_from_events().is_err());
-        assert!(runtime.probe_workspace_overlay_from_events().is_err());
+        assert!(!runtime.has_pending_workspace_events());
         assert_eq!(
-            runtime.workspace_event_buffer.lock().unwrap().scope,
-            WorkspaceProbeScope::Full
+            runtime.workspace_progress_snapshot().published_revision,
+            observed
         );
-        drop(handle);
-        runtime.probe_workspace_overlay_from_events().unwrap();
-        assert_eq!(runtime.dirty_catalog_visible_paths().new.len(), 2);
+        assert_eq!(runtime.published_overlay_paths().unwrap().new.len(), 1);
     }
 
     #[test]

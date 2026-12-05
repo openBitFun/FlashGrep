@@ -242,6 +242,9 @@ impl Default for RepoConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefreshPolicyConfig {
+    /// Skip periodic full audits while the native watcher is active.
+    #[serde(default)]
+    pub disable_periodic_reconcile: bool,
     #[serde(default = "default_base_delta_max_segments")]
     pub base_delta_max_segments: usize,
     #[serde(default = "default_base_delta_max_delete_segments")]
@@ -260,6 +263,7 @@ pub struct RefreshPolicyConfig {
 impl Default for RefreshPolicyConfig {
     fn default() -> Self {
         Self {
+            disable_periodic_reconcile: false,
             base_delta_max_segments: default_base_delta_max_segments(),
             base_delta_max_delete_segments: default_base_delta_max_delete_segments(),
             base_delta_max_bytes_ratio: default_base_delta_max_bytes_ratio(),

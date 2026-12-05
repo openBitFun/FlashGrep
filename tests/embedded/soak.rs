@@ -133,7 +133,10 @@ fn exercise(files: usize, duration: Duration) -> Result<()> {
                 git_mode: GitMode::Filesystem,
                 ..Default::default()
             },
-            refresh: Default::default(),
+            refresh: flashgrep::daemon::protocol::RefreshPolicyConfig {
+                disable_periodic_reconcile: true,
+                ..Default::default()
+            },
         },
     })?
     else {
@@ -244,6 +247,7 @@ fn exercise(files: usize, duration: Duration) -> Result<()> {
     let reads = counters.map(AtomicUsize::into_inner);
     assert!(reads.iter().all(|&n| n > 0), "per-reader queries {reads:?}");
     let elapsed = started.elapsed();
+    eprintln!("SOAK workload complete");
     let mut final_query = published;
     final_query.query.freshness = QueryFreshness::Reconciled;
     assert_eq!(

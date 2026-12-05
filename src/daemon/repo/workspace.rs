@@ -11,9 +11,8 @@ use crate::{
 };
 
 use super::{
-    overlay::WorkspaceOverlayWritePlan,
-    watch::{WorkspaceEventBuffer, WorkspaceProbeScope},
-    DirtyPathSet, RepoPhase, RepoRuntime,
+    overlay::WorkspaceOverlayWritePlan, watch::WorkspaceEventBuffer, DirtyPathSet, RepoPhase,
+    RepoRuntime,
 };
 use crate::daemon::repo::status::apply_workspace_dirty_status;
 
@@ -229,7 +228,7 @@ impl RepoRuntime {
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned()),
         )?;
-        let generation = self.reconcile_dirty_catalog(&dirty)?;
+        let generation = self.reconcile_dirty_catalog(&dirty, None)?;
         let dirty_count = dirty.stats().modified + dirty.stats().deleted + dirty.stats().new;
         let plan = self
             .build_overlay_rebuild_plan(dirty)?
@@ -260,6 +259,26 @@ impl RepoRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        self.refresh_workspace_overlay_locked(on_progress, mode)
+    }
+
+    /// The base builder holds discovery throughout the build and this full
+    /// content check. Events admitted after the drain remain pending.
+    pub(super) fn reconcile_after_base_build(&self) -> Result<()> {
+        self.take_workspace_events();
+        let result =
+            self.refresh_workspace_overlay_locked(&mut |_| {}, OverlayRefreshMode::FullRebuild);
+        if result.is_err() {
+            self.enqueue_full_workspace_probe();
+        }
+        result
+    }
+
+    fn refresh_workspace_overlay_locked(
+        &self,
+        on_progress: &mut dyn FnMut(IndexProgress),
+        mode: OverlayRefreshMode,
+    ) -> Result<()> {
         match self.current_base_snapshot_key() {
             Ok(Some(snapshot_key)) => {
                 on_progress(IndexProgress::new(
@@ -361,6 +380,10 @@ impl RepoRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        self.probe_workspace_overlay_locked()
+    }
+
+    fn probe_workspace_overlay_locked(&self) -> Result<bool> {
         record_probe_mode_for_test("full");
         match self.current_base_snapshot_key() {
             Ok(Some(snapshot_key)) => {
@@ -402,21 +425,27 @@ impl RepoRuntime {
     }
 
     pub(super) fn probe_workspace_overlay_from_events(&self) -> Result<bool> {
+        let _discovery = self
+            .workspace_discovery_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let events = self.take_workspace_events();
+        if !events.observed && !self.workspace_probe_pending() {
+            return Ok(true);
+        }
         let scoped = events.use_fast_path();
         let result = if scoped {
             self.probe_workspace_event_batch(&events)
         } else {
-            self.probe_workspace_overlay()
+            self.probe_workspace_overlay_locked()
         };
         if let Err(error) = &result {
             // A concurrent edit can interrupt a content read. Retry the complete
             // consumed scope together with any newer, already queued events.
-            if scoped && events.scope == WorkspaceProbeScope::Paths && retryable_workspace_io(error)
-            {
-                self.enqueue_workspace_events(
+            if scoped && retryable_workspace_io(error) {
+                self.requeue_workspace_paths(
                     events.candidate_paths.into_iter().collect(),
-                    WorkspaceProbeScope::RetryPaths,
+                    events.revision,
                 );
             } else {
                 self.enqueue_full_workspace_probe();
@@ -426,10 +455,6 @@ impl RepoRuntime {
     }
 
     fn probe_workspace_event_batch(&self, events: &WorkspaceEventBuffer) -> Result<bool> {
-        let _discovery = self
-            .workspace_discovery_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         record_probe_mode_for_test("fast");
         match self.current_base_snapshot_key() {
             Ok(Some(snapshot_key)) => {
@@ -606,7 +631,7 @@ impl RepoRuntime {
     }
 }
 
-fn retryable_workspace_io(error: &AppError) -> bool {
+pub(super) fn retryable_workspace_io(error: &AppError) -> bool {
     use std::io::ErrorKind;
     let io = match error {
         AppError::Io(error) => Some(error),

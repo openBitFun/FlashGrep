@@ -310,6 +310,9 @@ pub(super) struct DaemonOpenArgs {
     pub(super) base_delta_max_bytes_ratio: f64,
     #[arg(long, default_value_t = 4)]
     pub(super) base_head_cache_entries: usize,
+    /// Skip periodic full audits when the native filesystem watcher is active.
+    #[arg(long)]
+    pub(super) disable_periodic_reconcile: bool,
     #[arg(long, default_value_t = 2_000)]
     pub(super) overlay_merge_min_delay_ms: u64,
     #[arg(long, default_value_t = 10_000)]
@@ -339,6 +342,7 @@ impl DaemonOpenArgs {
                 max_sparse_len: self.max_sparse_len,
             },
             refresh: crate::daemon::protocol::RefreshPolicyConfig {
+                disable_periodic_reconcile: self.disable_periodic_reconcile,
                 base_delta_max_segments: self.base_delta_max_segments,
                 base_delta_max_delete_segments: self.base_delta_max_delete_segments,
                 base_delta_max_bytes_ratio: self.base_delta_max_bytes_ratio,

@@ -220,19 +220,29 @@ impl DirtyCatalog {
         }
     }
 
-    pub(super) fn reconcile_with_dirty_set(&mut self, dirty: &DirtyPathSet) -> Result<u64> {
+    pub(super) fn reconcile_with_dirty_set(
+        &mut self,
+        dirty: &DirtyPathSet,
+        observed: Option<&DirtyPathSet>,
+    ) -> Result<u64> {
+        // Finish fallible reads before changing the catalog. A named notification
+        // only invalidates the files it covers, even if other dirty files are locked.
+        let mut versions = Vec::new();
+        for (path, kind) in observed.unwrap_or(dirty).iter_paths() {
+            let previous = self.entries.get(&path).map(|entry| &entry.observed_version);
+            let version = observe_file_version(&path, previous)?;
+            versions.push((path, kind, version));
+        }
         let active_paths = dirty.all_paths();
         let entries_before = self.entries.len();
         self.entries
             .retain(|path, _| active_paths.contains(path.as_str()));
         let mut changed = self.entries.len() != entries_before;
-
-        for (path, kind) in dirty.iter_paths() {
-            let previous = self.entries.get(&path).map(|entry| &entry.observed_version);
-            let (observed_version, stable_stamp) = observe_file_version(&path, previous)?;
+        for (path, kind, (observed_version, stable_stamp)) in versions {
             match self.entries.get_mut(&path) {
                 Some(entry)
-                    if entry.kind == kind
+                    if observed.is_none()
+                        && entry.kind == kind
                         && entry.state == DirtyCatalogState::ReadyOverlay
                         && entry.observed_version == observed_version =>
                 {
@@ -427,31 +437,16 @@ impl RepoRuntime {
         catalog.persist(&path)
     }
 
-    pub(super) fn reconcile_dirty_catalog(&self, dirty: &DirtyPathSet) -> Result<u64> {
+    pub(super) fn reconcile_dirty_catalog(
+        &self,
+        dirty: &DirtyPathSet,
+        observed: Option<&DirtyPathSet>,
+    ) -> Result<u64> {
         let mut catalog = match self.dirty_catalog.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        catalog.reconcile_with_dirty_set(dirty)
-    }
-
-    pub(super) fn invalidate_observed_dirty_paths(&self, paths: &DirtyPathSet) {
-        let mut catalog = self
-            .dirty_catalog
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = false;
-        for path in paths.all_paths() {
-            if let Some(entry) = catalog.entries.get_mut(path) {
-                if entry.state == DirtyCatalogState::ReadyOverlay {
-                    entry.state = DirtyCatalogState::Dirty;
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            catalog.generation = catalog.generation.saturating_add(1);
-        }
+        catalog.reconcile_with_dirty_set(dirty, observed)
     }
 
     pub(super) fn persist_dirty_catalog(&self) -> Result<()> {
@@ -690,7 +685,7 @@ mod tests {
         };
         let mut catalog = DirtyCatalog::default();
         catalog
-            .reconcile_with_dirty_set(&dirty)
+            .reconcile_with_dirty_set(&dirty, None)
             .expect("reconcile catalog");
         let stats = catalog.dirty_stats();
         assert_eq!((stats.modified, stats.deleted, stats.new), (1, 0, 0));
@@ -717,7 +712,7 @@ mod tests {
             ..DirtyPathSet::default()
         };
         let mut catalog = DirtyCatalog::default();
-        catalog.reconcile_with_dirty_set(&dirty).unwrap();
+        catalog.reconcile_with_dirty_set(&dirty, None).unwrap();
         catalog.mark_ready(&dirty, catalog.generation);
         let stored = temp.path().join("catalog.json");
         catalog.persist(&stored).unwrap();
@@ -738,7 +733,7 @@ mod tests {
             .unwrap();
         assert!(!catalog.matches_ready_versions(&dirty).unwrap());
         let generation = catalog.generation;
-        assert!(catalog.reconcile_with_dirty_set(&dirty).unwrap() > generation);
+        assert!(catalog.reconcile_with_dirty_set(&dirty, None).unwrap() > generation);
         assert!(!catalog.matches_ready_versions(&dirty).unwrap());
     }
 
@@ -754,7 +749,7 @@ mod tests {
         };
         let mut catalog = DirtyCatalog::default();
         catalog
-            .reconcile_with_dirty_set(&dirty)
+            .reconcile_with_dirty_set(&dirty, None)
             .expect("reconcile catalog");
         let catalog_path = temp.path().join("dirty-catalog.json");
         catalog.persist(&catalog_path).expect("persist catalog");

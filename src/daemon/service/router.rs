@@ -122,6 +122,7 @@ impl DaemonService {
                 let status = self.repos.open_repo(OpenRepoRequest {
                     build_config: resolved.build_config,
                     refresh_policy: RepoRefreshPolicy {
+                        disable_periodic_reconcile: params.refresh.disable_periodic_reconcile,
                         base_delta_max_segments: params.refresh.base_delta_max_segments,
                         base_delta_max_delete_segments: params
                             .refresh
@@ -286,6 +287,7 @@ impl DaemonService {
         let mut status = self.repos.open_repo(OpenRepoRequest {
             build_config: resolved.build_config,
             refresh_policy: RepoRefreshPolicy {
+                disable_periodic_reconcile: params.refresh.disable_periodic_reconcile,
                 base_delta_max_segments: params.refresh.base_delta_max_segments,
                 base_delta_max_delete_segments: params.refresh.base_delta_max_delete_segments,
                 base_delta_max_bytes_ratio: params.refresh.base_delta_max_bytes_ratio,

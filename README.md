@@ -112,6 +112,8 @@ The daemon and MCP APIs expose three freshness policies:
 | `reconciled` | Reconcile the known workspace changes before querying; fail if publication fails. |
 | `filesystem` | Scan the current files directly without updating the index. |
 
+For callback-driven updates without the five-minute background audit, set `refresh.disable_periodic_reconcile = true` on `OpenRepoParams` or `EnsureRepoParams`, or pass `--disable-periodic-reconcile` to `daemon open`. A reported watcher overflow, startup with an existing index, changed ignore rules, and explicit reconciliation still trigger recovery. If a native watcher is unavailable, polling continues. With the periodic audit disabled, a silently missed notification can leave a published result stale until the next reconciliation.
+
 Use `reconciled` when a caller needs known changes published before the query, and `filesystem` when it needs a direct current-filesystem read. Neither direct scanning nor reconciliation is an atomic snapshot across concurrent edits.
 
 ## Use from Rust

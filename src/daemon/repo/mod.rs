@@ -184,6 +184,7 @@ pub struct RepoTaskStatus {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RepoRefreshPolicy {
+    pub disable_periodic_reconcile: bool,
     pub base_delta_max_segments: usize,
     pub base_delta_max_delete_segments: usize,
     pub base_delta_max_bytes_ratio: f64,
@@ -196,6 +197,7 @@ pub struct RepoRefreshPolicy {
 impl Default for RepoRefreshPolicy {
     fn default() -> Self {
         Self {
+            disable_periodic_reconcile: false,
             base_delta_max_segments: 8,
             base_delta_max_delete_segments: 8,
             base_delta_max_bytes_ratio: 0.10,
@@ -849,6 +851,7 @@ struct RepoRuntime {
     base_delta_max_bytes_ratio: f64,
     base_head_cache_entries: usize,
 
+    disable_periodic_reconcile: bool,
     overlay_merge_min_delay: std::time::Duration,
     overlay_merge_retry_delay: std::time::Duration,
     notifier: Arc<dyn Fn(ServiceNotificationEvent) + Send + Sync>,
@@ -937,6 +940,7 @@ impl RepoRuntime {
         refresh_policy: &RepoRefreshPolicy,
     ) -> bool {
         self.build_config == *build_config
+            && self.disable_periodic_reconcile == refresh_policy.disable_periodic_reconcile
             && self.base_delta_max_segments == refresh_policy.base_delta_max_segments
             && self.base_delta_max_delete_segments == refresh_policy.base_delta_max_delete_segments
             && self.base_delta_max_bytes_ratio == refresh_policy.base_delta_max_bytes_ratio
@@ -979,6 +983,7 @@ impl RepoRuntime {
             workspace_discovery_lock: Mutex::new(()),
             #[cfg(test)]
             overlay_publication_failpoint: Mutex::new(None),
+            disable_periodic_reconcile: refresh_policy.disable_periodic_reconcile,
             base_delta_max_segments: refresh_policy.base_delta_max_segments,
             base_delta_max_delete_segments: refresh_policy.base_delta_max_delete_segments,
             base_delta_max_bytes_ratio: refresh_policy.base_delta_max_bytes_ratio,

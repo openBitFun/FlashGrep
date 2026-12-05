@@ -67,8 +67,8 @@ impl RepoRuntime {
     ) -> Result<WorkspaceOverlayWritePlan> {
         let revision = self.observe_workspace_revision();
         let base_id = self.current_base_publication_id()?;
-        let dirty = self.diff_against_base_snapshot_worktree()?;
-        let catalog_generation = self.reconcile_dirty_catalog(&dirty)?;
+        let dirty = self.diff_against_base_snapshot_worktree(true)?;
+        let catalog_generation = self.reconcile_dirty_catalog(&dirty, None)?;
         let plan = self.build_overlay_rebuild_plan_at_generation(dirty, catalog_generation)?;
         self.validate_discovery_base(&base_id, Some(&plan))?;
         self.record_workspace_reconciled(revision);
@@ -80,8 +80,8 @@ impl RepoRuntime {
     ) -> Result<Option<WorkspaceOverlayWritePlan>> {
         let revision = self.observe_workspace_revision();
         let base_id = self.current_base_publication_id()?;
-        let dirty = self.diff_against_base_snapshot_worktree()?;
-        let plan = self.plan_overlay_update_from_dirty_probe(dirty)?;
+        let dirty = self.diff_against_base_snapshot_worktree(false)?;
+        let plan = self.plan_overlay_update_from_dirty_probe(dirty, None, &[])?;
         self.validate_discovery_base(&base_id, plan.as_ref())?;
         self.record_workspace_reconciled(revision);
         if plan.is_none() {
@@ -104,16 +104,34 @@ impl RepoRuntime {
             return Ok(None);
         }
         let base_id = self.current_base_publication_id()?;
-        let delta = self.diff_against_base_snapshot_event_paths(&candidate_paths)?;
+        let mut deferred = Vec::new();
+        let delta = self.diff_against_base_snapshot_filesystem(
+            Some(&candidate_paths),
+            true,
+            Some(&mut deferred),
+        )?;
         // A watcher notification is evidence beyond size/mtime. Re-observe dirty files
         // even when their metadata matches the previously published overlay.
-        self.invalidate_observed_dirty_paths(&delta);
         let mut dirty = self.dirty_catalog_visible_paths();
         for path in candidate_paths {
             dirty.remove_path_scope(&path);
         }
-        dirty.merge(delta);
-        let plan = self.plan_overlay_update_from_dirty_probe(dirty)?;
+        dirty.merge(delta.clone());
+        let revision = if deferred.is_empty() {
+            revision
+        } else {
+            // Retain the published document until a later read succeeds. Siblings
+            // from this notification can publish without acknowledging the whole batch.
+            let published = self.published_overlay_paths()?;
+            for path in &deferred {
+                if let Some(kind) = published.kind_for_path(path) {
+                    dirty.upsert(path.clone(), kind);
+                }
+            }
+            self.requeue_workspace_paths(deferred.iter().map(PathBuf::from).collect(), revision);
+            self.workspace_progress_snapshot().published_revision
+        };
+        let plan = self.plan_overlay_update_from_dirty_probe(dirty, Some(&delta), &deferred)?;
         self.validate_discovery_base(&base_id, plan.as_ref())?;
         self.record_workspace_reconciled(revision);
         if plan.is_none() {
@@ -126,12 +144,17 @@ impl RepoRuntime {
     pub(super) fn plan_overlay_update_from_dirty_probe(
         &self,
         dirty: DirtyPathSet,
+        observed: Option<&DirtyPathSet>,
+        deferred: &[String],
     ) -> Result<Option<WorkspaceOverlayWritePlan>> {
         let generation_before = self.dirty_catalog_generation();
-        let catalog_generation = self.reconcile_dirty_catalog(&dirty)?;
+        let catalog_generation = self.reconcile_dirty_catalog(&dirty, observed)?;
         let catalog_changed = catalog_generation != generation_before;
         let published_overlay_paths = self.published_overlay_paths()?;
-        let pending_dirty = self.dirty_catalog_pending_paths();
+        let mut pending_dirty = self.dirty_catalog_pending_paths();
+        for path in deferred {
+            pending_dirty.remove(path);
+        }
         let published_overlay_snapshot_available =
             self.snapshot_published_overlay_paths()?.is_some() || dirty.is_empty();
 
@@ -372,15 +395,16 @@ impl RepoRuntime {
         Ok(Some(catalog))
     }
 
-    fn diff_against_base_snapshot_worktree(&self) -> Result<DirtyPathSet> {
-        self.diff_against_base_snapshot_filesystem(None)
+    fn diff_against_base_snapshot_worktree(&self, verify_content: bool) -> Result<DirtyPathSet> {
+        self.diff_against_base_snapshot_filesystem(None, verify_content, None)
     }
 
+    #[cfg(test)]
     pub(super) fn diff_against_base_snapshot_event_paths(
         &self,
         paths: &[PathBuf],
     ) -> Result<DirtyPathSet> {
-        self.diff_against_base_snapshot_filesystem(Some(paths))
+        self.diff_against_base_snapshot_filesystem(Some(paths), true, None)
     }
 
     pub(super) fn workspace_inventory_paths(
@@ -434,6 +458,8 @@ impl RepoRuntime {
     fn diff_against_base_snapshot_filesystem(
         &self,
         scopes: Option<&[PathBuf]>,
+        verify_content: bool,
+        deferred: Option<&mut Vec<String>>,
     ) -> Result<DirtyPathSet> {
         let root = &self.build_config.repo_path;
         let started = std::time::Instant::now();
@@ -441,7 +467,8 @@ impl RepoRuntime {
         let inventory_time = started.elapsed();
         let mut dirty = self.classify_paths_against_base_snapshot_with_verification(
             visible.iter().cloned(),
-            scopes.is_some(),
+            verify_content,
+            deferred,
         )?;
         if let Some(catalog) = self.base_snapshot_catalog()? {
             let mut record_missing = |logical: &str| {
@@ -479,9 +506,11 @@ impl RepoRuntime {
             }
         }
         let elapsed = started.elapsed();
-        if elapsed.as_secs() >= 1 {
+        if elapsed.as_secs() >= 1
+            || (scopes.is_none() && std::env::var_os("FLASHGREP_LOG_FULL_SCANS").is_some())
+        {
             eprintln!(
-                "flashgrep[slow-workspace-scan] scopes={:?} files={} inventory_ms={} total_ms={}",
+                "flashgrep[workspace-scan] scopes={:?} files={} inventory_ms={} total_ms={}",
                 scopes.map(<[_]>::len),
                 visible.len(),
                 inventory_time.as_millis(),
@@ -495,13 +524,14 @@ impl RepoRuntime {
     where
         I: IntoIterator<Item = String>,
     {
-        self.classify_paths_against_base_snapshot_with_verification(paths, false)
+        self.classify_paths_against_base_snapshot_with_verification(paths, false, None)
     }
 
     fn classify_paths_against_base_snapshot_with_verification<I>(
         &self,
         paths: I,
         verify_content: bool,
+        deferred: Option<&mut Vec<String>>,
     ) -> Result<DirtyPathSet>
     where
         I: IntoIterator<Item = String>,
@@ -538,19 +568,19 @@ impl RepoRuntime {
             .into_iter()
             .collect::<Vec<_>>();
         let storage_root = self.normalized_storage_root();
-        let classify = |path: String| -> Result<_> {
-            let Some(logical) = self.logical_repo_path(Path::new(&path)) else {
+        let classify = |path: &str| -> Result<_> {
+            let Some(logical) = self.logical_repo_path(Path::new(path)) else {
                 return Ok((None, None));
             };
             let base = catalog.get(&logical);
             let eligible = crate::files::workspace_path_is_eligible(
                 root,
-                Path::new(&path),
+                Path::new(path),
                 Some(&self.build_config.storage_root),
                 self.build_config.include_hidden,
-            ) && !Path::new(&path).starts_with(&storage_root);
+            ) && !Path::new(path).starts_with(&storage_root);
             let metadata = if eligible {
-                crate::files::workspace_file_metadata(root, Path::new(&path))?
+                crate::files::workspace_file_metadata(root, Path::new(path))?
                     .filter(|m| m.len() <= self.build_config.max_file_size)
             } else {
                 None
@@ -558,7 +588,7 @@ impl RepoRuntime {
             let (hash, observation) = match metadata.as_ref() {
                 Some(metadata) => observations.inspect(
                     &logical,
-                    Path::new(&path),
+                    Path::new(path),
                     metadata,
                     verify_content,
                     self.build_config.max_file_size,
@@ -576,15 +606,27 @@ impl RepoRuntime {
                 (None, Some(_)) => Some(DirtyPathKind::New),
                 _ => None,
             };
-            Ok((
-                kind.map(|kind| (path, kind)),
-                observation.map(|observation| (logical, observation)),
-            ))
+            Ok((kind, observation.map(|observation| (logical, observation))))
         };
+        let deferred = deferred.map(std::sync::Mutex::new);
         let outcomes = pool.install(|| {
             paths
                 .into_par_iter()
-                .map(classify)
+                .map(|path| match classify(&path) {
+                    Ok((kind, observation)) => Ok((kind.map(|k| (path, k)), observation)),
+                    Err(error) => {
+                        if let Some(deferred) = &deferred {
+                            if super::workspace::retryable_workspace_io(&error) {
+                                deferred
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .push(path);
+                                return Ok((None, None));
+                            }
+                        }
+                        Err(error)
+                    }
+                })
                 .collect::<Result<Vec<_>>>()
         })?;
         let mut dirty = DirtyPathSet::default();
