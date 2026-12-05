@@ -259,3 +259,6 @@ fn git_subdirectory_search_tracks_checkout_and_uncommitted_files() -> Result<()>
     service.shutdown();
     Ok(())
 }
+
+#[path = "embedded/soak.rs"]
+mod soak;

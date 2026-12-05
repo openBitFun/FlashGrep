@@ -1,12 +1,18 @@
 """Run the public Rust API tests with the packaged crate as a downstream dependency."""
 
+import argparse
+from collections import deque
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--soak", action="store_true", help="run the large concurrent search test")
+args = parser.parse_args()
 with tempfile.TemporaryDirectory() as tmp:
     consumer = Path(tmp)
     metadata = json.loads(subprocess.check_output(
@@ -25,7 +31,30 @@ with tempfile.TemporaryDirectory() as tmp:
         '[dev-dependencies]\ntempfile = "3"\n', encoding="utf-8",
     )
     (consumer / "tests").mkdir()
+    packaged_tests = consumer / archive.stem / "tests"
     for name in ["repository.rs", "embedded.rs"]:
-        shutil.copy(root / "tests" / name, consumer / "tests" / name)
+        shutil.copy(packaged_tests / name, consumer / "tests" / name)
+    shutil.copytree(packaged_tests / "embedded", consumer / "tests" / "embedded")
     shutil.copy(root / "Cargo.lock", consumer / "Cargo.lock")
-    subprocess.run(["cargo", "test", "--offline", "--target-dir", target_dir], cwd=consumer, check=True)
+    command = ["cargo", "test", "--offline", "--target-dir", target_dir]
+    if args.soak:
+        command += ["--release", "--test", "embedded", "--", "--ignored", "--exact",
+                    "soak::large_repository_concurrent_search", "--nocapture"]
+        # Stream progress without flooding the Actions log with watcher events.
+        tail = deque(maxlen=100)
+        passed = None
+        with subprocess.Popen(command, cwd=consumer, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, errors="replace") as test:
+            for line in test.stdout:
+                tail.append(line)
+                if line.startswith(("SOAK ", "   Compiling ", "test result:")) or "panicked at" in line:
+                    print(line, end="", flush=True)
+                if line.startswith("SOAK passed "):
+                    passed = line.strip()
+            if test.wait() or not passed:
+                raise SystemExit("".join(tail))
+        if summary := os.getenv("GITHUB_STEP_SUMMARY"):
+            with open(summary, "a", encoding="utf-8") as report:
+                print(passed, file=report)
+    else:
+        subprocess.run(command, cwd=consumer, check=True)

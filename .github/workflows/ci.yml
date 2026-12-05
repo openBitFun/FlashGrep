@@ -2,6 +2,12 @@ name: ci
 
 on:
   workflow_dispatch:
+    inputs:
+      soak_minutes:
+        description: Concurrent search on 200,000 files (minutes after indexing)
+        type: choice
+        default: '0'
+        options: ['0', '30', '120', '240']
   push:
     branches:
       - main
@@ -15,6 +21,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  large-repo-soak:
+    if: github.event_name == 'workflow_dispatch' && inputs.soak_minutes != '0'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fetch --locked
+      - name: Run concurrent searches and edits through the packaged Rust crate
+        env:
+          FLASHGREP_SOAK_MINUTES: ${{ inputs.soak_minutes }}
+        run: python scripts/test-crate-consumer.py --soak
+
   rust-checks:
     name: rust-checks (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
