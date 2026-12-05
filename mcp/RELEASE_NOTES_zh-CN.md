@@ -1,5 +1,19 @@
 # flashgrep MCP 变更说明
 
+发布时间：2026-12-05 +0800
+
+## v0.2.18
+
+### 本次包内容
+
+- MCP Server 版本：`0.2.18`
+- 内置 `flashgrep` 后端版本：`0.2.20`
+- 提供 Linux、macOS 和 Windows 六个平台的 release 二进制，以及 `flashgrep-mcp.zip`。
+
+### 关键改动
+
+- 更新内置 Rust 后端，包含仓库搜索 API 和索引、查询修复。
+
 发布时间：2026-11-16 +0800
 
 ## v0.2.17

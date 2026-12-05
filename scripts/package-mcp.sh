@@ -9,16 +9,6 @@ package_name=flashgrep-mcp
 package_dir="$out_dir/$package_name"
 archive_path="$out_dir/$package_name.zip"
 
-crate_version=$(
-  cargo metadata --manifest-path "$repo_root/Cargo.toml" --no-deps --format-version 1 |
-    node -e 'const fs = require("node:fs"); const metadata = JSON.parse(fs.readFileSync(0, "utf8")); process.stdout.write(metadata.packages.find((pkg) => pkg.name === "flashgrep").version);'
-)
-mcp_version=$(node -e 'process.stdout.write(require(process.argv[1]).version)' "$repo_root/mcp/package.json")
-if [[ "$mcp_version" != "$crate_version" ]]; then
-  echo "version mismatch: flashgrep=$crate_version flashgrep-mcp=$mcp_version" >&2
-  exit 1
-fi
-
 binaries=(
   flashgrep-aarch64-apple-darwin
   flashgrep-x86_64-apple-darwin

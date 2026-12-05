@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.18 - 2026-12-05
+
+- Updated the bundled `flashgrep` backend to v0.2.20.
+- Published the matching MCP bundle with the current Rust repository search API and index fixes.
+
 ## v0.2.17 - 2026-11-16
 
 - Published the OpenBitFun distribution with the current indexed workspace and MCP implementation.
