@@ -1499,89 +1499,49 @@ fn watcher_reconciles_repeated_untracked_file_operation_sequences() {
         matches!(status.phase, crate::daemon::protocol::RepoPhase::ReadyClean)
     });
 
+    let check = |token, matches, new_files| {
+        wait_for_search_with_status(
+            &service,
+            &repo_id,
+            query(token),
+            vec![canonical_sequence_scope_path(&untracked)],
+            matches,
+            |status| {
+                let dirty = &status.dirty_files;
+                (dirty.modified, dirty.deleted, dirty.new) == (0, 0, new_files)
+            },
+        );
+    };
+
     remove_sequence_file(&untracked);
-    let status =
-        wait_for_scoped_token_count(&service, &repo_id, &untracked, "SEQ_UNTRACKED_ADD_1", 0);
-    assert_exact_dirty_stats(&status, 0, 0, 0);
+    check("SEQ_UNTRACKED_ADD_1", 0, 0);
 
     write_sequence_token(&untracked, "SEQ_UNTRACKED_ADD_1");
-    let status =
-        wait_for_scoped_token_count(&service, &repo_id, &untracked, "SEQ_UNTRACKED_ADD_1", 1);
-    assert_exact_dirty_stats(&status, 0, 0, 1);
+    check("SEQ_UNTRACKED_ADD_1", 1, 1);
 
     write_sequence_token(&untracked, "SEQ_UNTRACKED_ADD_2");
-    let status =
-        wait_for_scoped_token_count(&service, &repo_id, &untracked, "SEQ_UNTRACKED_ADD_1", 0);
-    assert_exact_dirty_stats(&status, 0, 0, 1);
-    let status =
-        wait_for_scoped_token_count(&service, &repo_id, &untracked, "SEQ_UNTRACKED_ADD_2", 1);
-    assert_exact_dirty_stats(&status, 0, 0, 1);
+    check("SEQ_UNTRACKED_ADD_1", 0, 1);
+    check("SEQ_UNTRACKED_ADD_2", 1, 1);
 
     remove_sequence_file(&untracked);
-    let status =
-        wait_for_scoped_token_count(&service, &repo_id, &untracked, "SEQ_UNTRACKED_ADD_2", 0);
-    assert_exact_dirty_stats(&status, 0, 0, 0);
+    check("SEQ_UNTRACKED_ADD_2", 0, 0);
 
     remove_sequence_file(&untracked);
-    let status =
-        wait_for_scoped_token_count(&service, &repo_id, &untracked, "SEQ_UNTRACKED_ADD_2", 0);
-    assert_exact_dirty_stats(&status, 0, 0, 0);
+    check("SEQ_UNTRACKED_ADD_2", 0, 0);
 
     write_sequence_token(&untracked, "SEQ_UNTRACKED_DELETE_ADD_1");
-    let status = wait_for_scoped_token_count(
-        &service,
-        &repo_id,
-        &untracked,
-        "SEQ_UNTRACKED_DELETE_ADD_1",
-        1,
-    );
-    assert_exact_dirty_stats(&status, 0, 0, 1);
+    check("SEQ_UNTRACKED_DELETE_ADD_1", 1, 1);
 
     write_sequence_token(&untracked, "SEQ_UNTRACKED_DELETE_ADD_2");
-    let status = wait_for_scoped_token_count(
-        &service,
-        &repo_id,
-        &untracked,
-        "SEQ_UNTRACKED_DELETE_ADD_1",
-        0,
-    );
-    assert_exact_dirty_stats(&status, 0, 0, 1);
-    let status = wait_for_scoped_token_count(
-        &service,
-        &repo_id,
-        &untracked,
-        "SEQ_UNTRACKED_DELETE_ADD_2",
-        1,
-    );
-    assert_exact_dirty_stats(&status, 0, 0, 1);
+    check("SEQ_UNTRACKED_DELETE_ADD_1", 0, 1);
+    check("SEQ_UNTRACKED_DELETE_ADD_2", 1, 1);
 
     remove_sequence_file(&untracked);
     write_sequence_token(&untracked, "SEQ_UNTRACKED_DELETE_WRITE_WRITE_1");
     write_sequence_token(&untracked, "SEQ_UNTRACKED_DELETE_WRITE_WRITE_2");
-    let status = wait_for_scoped_token_count(
-        &service,
-        &repo_id,
-        &untracked,
-        "SEQ_UNTRACKED_DELETE_ADD_2",
-        0,
-    );
-    assert_exact_dirty_stats(&status, 0, 0, 1);
-    let status = wait_for_scoped_token_count(
-        &service,
-        &repo_id,
-        &untracked,
-        "SEQ_UNTRACKED_DELETE_WRITE_WRITE_1",
-        0,
-    );
-    assert_exact_dirty_stats(&status, 0, 0, 1);
-    let status = wait_for_scoped_token_count(
-        &service,
-        &repo_id,
-        &untracked,
-        "SEQ_UNTRACKED_DELETE_WRITE_WRITE_2",
-        1,
-    );
-    assert_exact_dirty_stats(&status, 0, 0, 1);
+    check("SEQ_UNTRACKED_DELETE_ADD_2", 0, 1);
+    check("SEQ_UNTRACKED_DELETE_WRITE_WRITE_1", 0, 1);
+    check("SEQ_UNTRACKED_DELETE_WRITE_WRITE_2", 1, 1);
 }
 
 #[test]
