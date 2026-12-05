@@ -2379,6 +2379,11 @@ fn repeated_incremental_edits_converge_to_expected_overlay_state() {
     };
     build_repo(&service, &repo_id);
 
+    wait_for_workspace_watcher_active(&service, &repo_id);
+    wait_for_status(&service, &repo_id, |s| {
+        !s.workspace_probe_pending && s.active_task_id.is_none()
+    });
+
     let mut latest = String::new();
     let mut prior_tokens = Vec::new();
     for index in 0..8 {
@@ -2388,21 +2393,32 @@ fn repeated_incremental_edits_converge_to_expected_overlay_state() {
         }
         fs::write(&tracked, format!("const VALUE: &str = \"{latest}\";\n"))
             .expect("rewrite should succeed");
+        if index == 0 {
+            // Establish an actual overlay before issuing the burst of rewrites.
+            wait_for_status(&service, &repo_id, |s| {
+                s.overlay
+                    .as_ref()
+                    .is_some_and(|overlay| overlay.active_segments > 0)
+            });
+        }
     }
 
     let _ = wait_for_search_count(&service, &repo_id, &latest, 1);
 
+    // Separate checkpoints may leave multiple live segments below the tiered
+    // merge threshold. Verify durable, idle state and exact search visibility.
+    let max_segments = crate::index_engine::config::MergePolicyConfig::default().max_segments;
     let settled = wait_for_status(&service, &repo_id, |status| {
         status.overlay.as_ref().is_some_and(|overlay| {
             !overlay.merge_requested
                 && !overlay.merge_running
                 && overlay.active_delete_segments == 0
-                && overlay.active_segments == 1
+                && overlay.uncommitted_ops == 0
+                && (1..=max_segments).contains(&overlay.active_segments)
         })
     });
     let overlay = settled.overlay.expect("overlay stats should be present");
-    assert_eq!(overlay.active_segments, 1);
-    assert_eq!(overlay.active_delete_segments, 0);
+    assert!(overlay.merge_attempts > 0);
     assert_eq!(overlay.merge_failed, 0);
 
     let _ = wait_for_search_count(&service, &repo_id, "REPEAT_BASE", 0);

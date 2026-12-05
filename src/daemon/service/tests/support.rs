@@ -405,7 +405,10 @@ where
         }
         thread::sleep(Duration::from_millis(50));
     }
-    panic!("timed out waiting for repo status");
+    panic!(
+        "timed out waiting for repo status: {:?}",
+        get_status(service, repo_id)
+    );
 }
 
 pub(super) fn wait_for_dirty_stats(
