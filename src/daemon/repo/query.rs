@@ -39,6 +39,13 @@ impl RepoRuntime {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn drop_workspace_overlay_reader_for_tests(&self) {
+        if let Some(old) = self.workspace_overlay_engine.lock().unwrap().take() {
+            old.retire();
+        }
+    }
+
     pub(super) fn refresh(&self, force: bool) -> Result<RepoStatus> {
         let head_changed = self.observe_git_head_transition()?;
         if force {
@@ -627,6 +634,24 @@ mod freshness_tests {
                 .searches_with_match,
             2
         );
+    }
+
+    #[test]
+    fn clean_indexed_search_does_not_schedule_workspace_probe_for_missing_overlay() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = setup(&temp);
+        // A real watcher can independently schedule a probe during the query.
+        runtime.drop_workspace_overlay_reader_for_tests();
+        assert!(!runtime.workspace_probe_pending());
+
+        let mut search = request(QueryFreshness::Published);
+        search.query.regex_pattern = "BASE_TOKEN".into();
+        search.query.patterns = vec!["BASE_TOKEN".into()];
+        let response = runtime.search(search).unwrap();
+        assert_eq!(response.backend, QueryBackend::IndexedClean);
+        assert_eq!(response.results.matched_lines, 1);
+        assert_eq!(response.status.phase, RepoPhase::ReadyClean);
+        assert!(!runtime.workspace_probe_pending());
     }
 
     #[test]

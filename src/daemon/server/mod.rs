@@ -215,9 +215,10 @@ pub fn read_state_file(path: &Path) -> Result<DaemonStateFile> {
 }
 
 fn write_state_file(path: &Path, addr: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    fs::create_dir_all(parent)?;
     let record = DaemonStateFile {
         version: 1,
         addr: addr.to_string(),
@@ -230,7 +231,11 @@ fn write_state_file(path: &Path, addr: &str) -> Result<()> {
     let json = serde_json::to_vec_pretty(&record).map_err(|error| {
         AppError::Protocol(format!("failed to encode daemon state file: {error}"))
     })?;
-    fs::write(path, json)?;
+    // Clients treat the state file's first appearance as a readiness signal.
+    let staging = tempfile::tempdir_in(parent)?;
+    let staged = staging.path().join("state.json");
+    fs::write(&staged, json)?;
+    crate::fs_atomic::replace_file(&staged, path)?;
     Ok(())
 }
 

@@ -503,22 +503,8 @@ impl RepoManager {
         let runtime = self.repo(repo_id)?;
         // Simulate loss of the engine instance, not a successful publication of
         // an empty overlay, which intentionally changes the published status.
-        self.drop_workspace_overlay_reader_for_tests(repo_id)?;
+        runtime.drop_workspace_overlay_reader_for_tests();
         runtime.mark_workspace_probe_pending();
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn drop_workspace_overlay_reader_for_tests(&self, repo_id: &str) -> Result<()> {
-        let runtime = self.repo(repo_id)?;
-        if let Some(old) = runtime
-            .workspace_overlay_engine
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            old.retire();
-        }
         Ok(())
     }
 
