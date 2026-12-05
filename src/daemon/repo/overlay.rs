@@ -554,6 +554,57 @@ mod publication_tests {
             .load(Ordering::Acquire));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn locked_workspace_file_retries_its_scope_before_full_recovery() {
+        use super::super::watch::WorkspaceProbeScope;
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime(&temp);
+        let root = &runtime.build_config.repo_path;
+        let locked = root.join("locked.rs");
+        fs::write(&locked, "BASE").unwrap();
+        runtime.build_base_snapshot().unwrap();
+        fs::write(&locked, "MODIFIED").unwrap();
+        let lock_file = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&locked)
+                .unwrap()
+        };
+        let handle = lock_file();
+        runtime.enqueue_workspace_events(vec![locked.clone()], WorkspaceProbeScope::Paths);
+        assert!(runtime.probe_workspace_overlay_from_events().is_err());
+        let added = root.join("added.rs");
+        fs::write(&added, "ADDED").unwrap();
+        runtime.enqueue_workspace_events(vec![added.clone()], WorkspaceProbeScope::Paths);
+        {
+            let events = runtime.workspace_event_buffer.lock().unwrap();
+            assert_eq!(events.scope, WorkspaceProbeScope::RetryPaths);
+            assert!(events.candidate_paths.contains(&locked));
+            assert!(events.candidate_paths.contains(&added));
+        }
+        fs::write(root.join("unobserved.rs"), "NO EVENT").unwrap();
+        drop(handle);
+        runtime.probe_workspace_overlay_from_events().unwrap();
+        let dirty = runtime.dirty_catalog_visible_paths();
+        assert_eq!(dirty.modified.len(), 1);
+        assert_eq!(dirty.new.len(), 1);
+
+        let handle = lock_file();
+        runtime.enqueue_workspace_events(vec![locked], WorkspaceProbeScope::Paths);
+        assert!(runtime.probe_workspace_overlay_from_events().is_err());
+        assert!(runtime.probe_workspace_overlay_from_events().is_err());
+        assert_eq!(
+            runtime.workspace_event_buffer.lock().unwrap().scope,
+            WorkspaceProbeScope::Full
+        );
+        drop(handle);
+        runtime.probe_workspace_overlay_from_events().unwrap();
+        assert_eq!(runtime.dirty_catalog_visible_paths().new.len(), 2);
+    }
+
     #[test]
     fn publication_keeps_notifications_admitted_after_the_consumed_batch_pending() {
         let temp = tempfile::tempdir().unwrap();

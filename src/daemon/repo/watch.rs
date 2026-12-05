@@ -42,18 +42,26 @@ fn reserve_event_bytes(bytes: &std::sync::atomic::AtomicUsize, requested: usize)
         .is_ok()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WorkspaceProbeScope {
+    #[default]
+    Paths,
+    RetryPaths,
+    Full,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct WorkspaceEventBuffer {
     pub(super) observed: bool,
     pub(super) revision: u64,
-    pub(super) full_probe_required: bool,
+    pub(super) scope: WorkspaceProbeScope,
     pub(super) candidate_paths: HashSet<PathBuf>,
     candidate_bytes: usize,
 }
 
 impl WorkspaceEventBuffer {
     pub(super) fn use_fast_path(&self) -> bool {
-        self.observed && !self.full_probe_required && !self.candidate_paths.is_empty()
+        self.observed && self.scope != WorkspaceProbeScope::Full && !self.candidate_paths.is_empty()
     }
 }
 
@@ -253,28 +261,32 @@ impl RepoRuntime {
             paths.clear();
             full_probe_required = true;
         }
-        if !full_probe_required && paths.is_empty() {
-            return;
+        if full_probe_required {
+            self.enqueue_full_workspace_probe();
+        } else if !paths.is_empty() {
+            self.enqueue_workspace_events(paths, WorkspaceProbeScope::Paths);
         }
-        self.enqueue_workspace_events(paths, full_probe_required);
     }
 
     pub(super) fn enqueue_full_workspace_probe(&self) {
-        self.enqueue_workspace_events(Vec::new(), true);
+        self.enqueue_workspace_events(Vec::new(), WorkspaceProbeScope::Full);
     }
 
-    pub(super) fn enqueue_workspace_events(&self, paths: Vec<PathBuf>, full_probe_required: bool) {
+    pub(super) fn enqueue_workspace_events(&self, paths: Vec<PathBuf>, scope: WorkspaceProbeScope) {
         let mut buffer = match self.workspace_event_buffer.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
         buffer.revision = self.observe_workspace_revision();
         buffer.observed = true;
-        if full_probe_required {
-            buffer.full_probe_required = true;
+        if scope == WorkspaceProbeScope::Full {
+            buffer.scope = scope;
             buffer.candidate_paths.clear();
             buffer.candidate_bytes = 0;
-        } else if !buffer.full_probe_required {
+        } else if buffer.scope != WorkspaceProbeScope::Full {
+            if scope == WorkspaceProbeScope::RetryPaths {
+                buffer.scope = scope;
+            }
             for path in paths {
                 if buffer.candidate_paths.contains(&path) {
                     continue;
@@ -284,7 +296,7 @@ impl RepoRuntime {
                 if buffer.candidate_paths.len() > WATCH_EVENT_CANDIDATE_LIMIT
                     || buffer.candidate_bytes > WATCH_EVENT_PATH_BYTES
                 {
-                    buffer.full_probe_required = true;
+                    buffer.scope = WorkspaceProbeScope::Full;
                     buffer.candidate_paths.clear();
                     buffer.candidate_bytes = 0;
                     break;

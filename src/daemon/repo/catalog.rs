@@ -400,12 +400,8 @@ impl RepoRuntime {
                 ignore_files: Vec::new(),
             },
         )?;
-        let in_scope = |path: &Path| {
-            scopes.is_none_or(|scopes| scopes.iter().any(|scope| path.starts_with(scope)))
-        };
         let mut visible: HashSet<String> = files
             .into_iter()
-            .filter(|path| in_scope(path))
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         let members = self.git_membership(scopes.is_none())?;

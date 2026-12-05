@@ -10,7 +10,11 @@ use crate::{
     worktree_diff::DirtyPathKind,
 };
 
-use super::{overlay::WorkspaceOverlayWritePlan, DirtyPathSet, RepoPhase, RepoRuntime};
+use super::{
+    overlay::WorkspaceOverlayWritePlan,
+    watch::{WorkspaceEventBuffer, WorkspaceProbeScope},
+    DirtyPathSet, RepoPhase, RepoRuntime,
+};
 use crate::daemon::repo::status::apply_workspace_dirty_status;
 
 #[derive(Debug, Clone, Copy)]
@@ -408,10 +412,12 @@ impl RepoRuntime {
         if let Err(error) = &result {
             // A concurrent edit can interrupt a content read. Retry the complete
             // consumed scope together with any newer, already queued events.
-            if scoped
-                && matches!(error, AppError::Io(e) if e.kind() == std::io::ErrorKind::Interrupted)
+            if scoped && events.scope == WorkspaceProbeScope::Paths && retryable_workspace_io(error)
             {
-                self.enqueue_workspace_events(events.candidate_paths.into_iter().collect(), false);
+                self.enqueue_workspace_events(
+                    events.candidate_paths.into_iter().collect(),
+                    WorkspaceProbeScope::RetryPaths,
+                );
             } else {
                 self.enqueue_full_workspace_probe();
             }
@@ -419,10 +425,7 @@ impl RepoRuntime {
         result
     }
 
-    fn probe_workspace_event_batch(
-        &self,
-        events: &super::watch::WorkspaceEventBuffer,
-    ) -> Result<bool> {
+    fn probe_workspace_event_batch(&self, events: &WorkspaceEventBuffer) -> Result<bool> {
         let _discovery = self
             .workspace_discovery_lock
             .lock()
@@ -601,6 +604,26 @@ impl RepoRuntime {
             .starts_with(&self.build_config.repo_path)
             .then_some(adjusted)
     }
+}
+
+fn retryable_workspace_io(error: &AppError) -> bool {
+    use std::io::ErrorKind;
+    let io = match error {
+        AppError::Io(error) => Some(error),
+        AppError::Ignore(error) => error.io_error(),
+        AppError::Walkdir(error) => error.io_error(),
+        _ => None,
+    };
+    io.is_some_and(|error| {
+        matches!(
+            error.kind(),
+            ErrorKind::NotFound
+                | ErrorKind::NotADirectory
+                | ErrorKind::PermissionDenied
+                | ErrorKind::Interrupted
+                | ErrorKind::WouldBlock
+        ) || cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
+    })
 }
 
 #[cfg(test)]
