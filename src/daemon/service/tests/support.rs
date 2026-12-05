@@ -120,6 +120,14 @@ pub(super) fn init_git_repo(repo_path: &std::path::Path) {
         .args(["init", "-q"])
         .status()
         .expect("git init should succeed");
+    // These fixtures compare bytes in the working tree with committed blobs.
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["config", "core.autocrlf", "false"])
+        .status()
+        .expect("git config should succeed")
+        .success());
     Command::new("git")
         .arg("-C")
         .arg(repo_path)

@@ -782,6 +782,24 @@ fn probe_tracks_new_text_files_inside_new_directory_without_extra_probe() {
     assert!(is_transition_or_indexed_workspace_backend(backend));
 }
 
+fn wait_for_probe_mode(path: &std::path::Path, expected: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let observed = loop {
+        let modes = fs::read_to_string(path).unwrap_or_default();
+        if modes.lines().any(|mode| mode == expected) || std::time::Instant::now() >= deadline {
+            break modes;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    unsafe {
+        std::env::remove_var("FLASHGREP_TEST_PROBE_MODE_FILE");
+    }
+    assert!(
+        observed.lines().any(|mode| mode == expected),
+        "expected {expected} probe in {observed:?}"
+    );
+}
+
 #[test]
 fn watcher_file_events_use_scoped_filesystem_probe() {
     let _serial = daemon_test_serial();
@@ -811,15 +829,7 @@ fn watcher_file_events_use_scoped_filesystem_probe() {
     assert!(is_transition_or_indexed_workspace_backend(backend));
     assert_exact_dirty_stats(&status, 1, 0, 0);
 
-    let probe_modes =
-        fs::read_to_string(&probe_mode_path).expect("probe mode log should be written");
-    unsafe {
-        std::env::remove_var("FLASHGREP_TEST_PROBE_MODE_FILE");
-    }
-    assert!(
-        probe_modes.lines().any(|line| line == "fast"),
-        "expected fast probe in {probe_modes:?}"
-    );
+    wait_for_probe_mode(&probe_mode_path, "fast");
 }
 
 #[test]
@@ -855,15 +865,7 @@ fn watcher_gitignore_events_trigger_full_filesystem_reconciliation() {
     assert!(is_transition_or_indexed_workspace_backend(backend));
     assert_exact_dirty_stats(&status, 0, 0, 1);
 
-    let probe_modes =
-        fs::read_to_string(&probe_mode_path).expect("probe mode log should be written");
-    unsafe {
-        std::env::remove_var("FLASHGREP_TEST_PROBE_MODE_FILE");
-    }
-    assert!(
-        probe_modes.lines().any(|line| line == "full"),
-        "expected full probe in {probe_modes:?}"
-    );
+    wait_for_probe_mode(&probe_mode_path, "full");
 }
 
 #[test]
@@ -2198,22 +2200,9 @@ fn probe_tracks_deleted_files() {
     assert_eq!(status.dirty_files.modified, 0);
     assert_eq!(status.dirty_files.new, 0);
 
-    match search_repo(&service, &repo_id, "BASE") {
-        Response::SearchCompleted {
-            backend,
-            results,
-            status,
-            ..
-        } => {
-            assert!(matches!(
-                backend,
-                SearchBackend::IndexedWorkspaceView | SearchBackend::IndexedClean
-            ));
-            assert_eq!(results.matched_lines, 0);
-            assert_eq!(status.dirty_files.deleted, 1);
-        }
-        other => panic!("unexpected response: {other:?}"),
-    }
+    let (backend, status) = wait_for_search_count(&service, &repo_id, "BASE", 0);
+    assert!(is_indexed_workspace_backend(backend));
+    assert_eq!(status.dirty_files.deleted, 1);
 }
 
 #[test]

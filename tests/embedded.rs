@@ -211,6 +211,8 @@ fn git_subdirectory_search_tracks_checkout_and_uncommitted_files() -> Result<()>
         Ok(())
     };
     git(&["init", "-q", "-b", "baseline"])?;
+    // Exercise real checkouts that convert repository LF to worktree CRLF.
+    git(&["config", "core.autocrlf", "true"])?;
     git(&["config", "user.name", "FlashGrep Test"])?;
     git(&["config", "user.email", "test@example.com"])?;
     fs::create_dir(root.join("src"))?;

@@ -37,7 +37,7 @@ impl SnapshotPathCatalog {
         let prefix = if logical_path.is_empty() {
             String::new()
         } else {
-            format!("{logical_path}{}", std::path::MAIN_SEPARATOR)
+            format!("{logical_path}/")
         };
         let descendants = self
             .entries

@@ -889,7 +889,7 @@ mod tests {
                 .search("OLD_TOKEN")
                 .expect("search")
                 .iter()
-                .any(|p| p.ends_with("nested/a.cc"))
+                .any(|p| Path::new(p).ends_with("nested/a.cc"))
             {
                 assert!(Instant::now() < deadline);
                 thread::sleep(Duration::from_millis(30));

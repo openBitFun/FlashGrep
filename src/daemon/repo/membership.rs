@@ -101,7 +101,7 @@ impl RepoRuntime {
                 .filter(|path| !path.is_empty())
                 .map(|path| {
                     std::str::from_utf8(path)
-                        .map(|path| path.replace('/', std::path::MAIN_SEPARATOR_STR))
+                        .map(str::to_owned)
                         .map_err(|_| AppError::InvalidIndex("Git member path is not UTF-8".into()))
                 })
                 .collect::<Result<BTreeSet<_>>>()?
@@ -126,7 +126,7 @@ pub(super) fn scoped_members<'a>(
     let prefix = if scope.is_empty() {
         String::new()
     } else {
-        format!("{scope}{}", std::path::MAIN_SEPARATOR)
+        format!("{scope}/")
     };
     exact
         .chain(
