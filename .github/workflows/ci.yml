@@ -16,8 +16,12 @@ concurrency:
 
 jobs:
   rust-checks:
-    name: rust-checks
-    runs-on: ubuntu-latest
+    name: rust-checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     timeout-minutes: 30
 
     steps:
@@ -29,8 +33,17 @@ jobs:
         with:
           node-version: 18
 
-      - name: Install benchmark tools
+      - name: Install ripgrep on Linux
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --yes ripgrep
+
+      - name: Install ripgrep on macOS
+        if: runner.os == 'macOS'
+        run: command -v rg || brew install ripgrep
+
+      - name: Install ripgrep on Windows
+        if: runner.os == 'Windows'
+        run: if (!(Get-Command rg -ErrorAction SilentlyContinue)) { choco install ripgrep -y }
 
       - name: Cache Rust dependencies
         uses: actions/cache@v4
@@ -48,6 +61,7 @@ jobs:
           rustc -Vv
           cargo -V
           node --version
+          rg --version
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -55,5 +69,16 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets --all-features
 
+      - name: Build the daemon used by benchmark tests
+        run: cargo build --locked --bin flashgrep
+
       - name: Run tests
-        run: cargo test --locked --all-targets --all-features
+        env:
+          CARGO_BIN_EXE_flashgrep: ${{ github.workspace }}/target/debug/flashgrep${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: cargo test --locked --all-targets --all-features --no-fail-fast
+
+      - name: Test documented Rust examples
+        run: cargo test --locked --doc
+
+      - name: Test the packaged crate from a downstream project
+        run: python scripts/test-crate-consumer.py

@@ -1,7 +1,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::{
-    ffi::OsStr,
     fs,
     io::ErrorKind,
     net::TcpListener,
@@ -33,37 +32,6 @@ fn supports_managed_daemon_tests() -> bool {
         }
         Err(error) => panic!("failed to probe managed daemon test support: {error}"),
     }
-}
-
-fn flashgrep_test_binary() -> PathBuf {
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_flashgrep") {
-        let candidate = PathBuf::from(path);
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-
-    if let Ok(current) = std::env::current_exe() {
-        let candidates = [
-            current.parent().map(|parent| parent.join("flashgrep")),
-            current
-                .parent()
-                .and_then(|parent| parent.parent())
-                .map(|parent| parent.join("flashgrep")),
-            Some(PathBuf::from("target/debug/flashgrep")),
-        ];
-        for candidate in candidates.into_iter().flatten() {
-            if candidate.exists()
-                && candidate
-                    .file_stem()
-                    .is_some_and(|stem| stem == OsStr::new("flashgrep"))
-            {
-                return candidate;
-            }
-        }
-    }
-
-    PathBuf::from("flashgrep")
 }
 
 fn ensure_git_repo_with_head(repo_path: &std::path::Path) {
@@ -136,7 +104,7 @@ fn managed_client_spawns_ensures_and_searches() {
         .expect("write should succeed");
     ensure_git_repo_with_head(&repo_path);
 
-    let managed = ManagedDaemonClient::new().with_daemon_program(flashgrep_test_binary());
+    let managed = ManagedDaemonClient::new().with_daemon_program(env!("CARGO_BIN_EXE_flashgrep"));
     let ensure = managed
         .ensure_repo(EnsureRepoParams {
             repo_path: repo_path.clone(),
@@ -229,7 +197,8 @@ fn managed_client_reuses_single_daemon_under_concurrent_ensure() {
     };
     let state_file =
         daemon_state_file_path(&ensure_params).expect("state file path should resolve");
-    let managed = Arc::new(ManagedDaemonClient::new().with_daemon_program(flashgrep_test_binary()));
+    let managed =
+        Arc::new(ManagedDaemonClient::new().with_daemon_program(env!("CARGO_BIN_EXE_flashgrep")));
     let barrier = Arc::new(Barrier::new(4));
 
     let handles = (0..4)
@@ -325,15 +294,19 @@ fn managed_client_glob_uses_daemon_protocol_scope() {
     .expect("write should succeed");
     ensure_git_repo_with_head(&repo_path);
 
-    let managed = ManagedDaemonClient::new().with_daemon_program(flashgrep_test_binary());
+    let managed = ManagedDaemonClient::new().with_daemon_program(env!("CARGO_BIN_EXE_flashgrep"));
+    let params = EnsureRepoParams {
+        repo_path: repo_path.clone(),
+        storage_root: None,
+        config: RepoConfig::default(),
+        refresh: Default::default(),
+    };
+    let ensured = managed
+        .ensure_repo(params.clone())
+        .expect("ensure workspace");
     let response = managed
         .glob(
-            EnsureRepoParams {
-                repo_path: repo_path.clone(),
-                storage_root: None,
-                config: RepoConfig::default(),
-                refresh: Default::default(),
-            },
+            params,
             GlobParams {
                 repo_id: String::new(),
                 scope: PathScope {
@@ -362,6 +335,9 @@ fn managed_client_glob_uses_daemon_protocol_scope() {
         }
         other => panic!("unexpected response: {other:?}"),
     }
+    DaemonClient::new(ensured.addr)
+        .send(flashgrep::daemon::protocol::Request::Shutdown)
+        .expect("shutdown should succeed");
 }
 
 #[test]
@@ -376,7 +352,7 @@ fn managed_client_can_open_without_ensuring_index() {
         .expect("write should succeed");
     ensure_git_repo_with_head(&repo_path);
 
-    let managed = ManagedDaemonClient::new().with_daemon_program(flashgrep_test_binary());
+    let managed = ManagedDaemonClient::new().with_daemon_program(env!("CARGO_BIN_EXE_flashgrep"));
     let opened = managed
         .open_repo(OpenRepoParams {
             repo_path,
@@ -397,4 +373,69 @@ fn managed_client_can_open_without_ensuring_index() {
     client
         .send(flashgrep::daemon::protocol::Request::Shutdown)
         .expect("shutdown should succeed");
+}
+
+#[test]
+fn cli_search_renders_scoped_live_results_and_reports_regex_errors() {
+    let root = tempdir().unwrap();
+    fs::create_dir(root.path().join("src")).unwrap();
+    fs::write(root.path().join("src/lib.rs"), "before\n").unwrap();
+    fs::write(root.path().join("lib.rs"), "after\n").unwrap();
+    let managed = ManagedDaemonClient::new().with_daemon_program(env!("CARGO_BIN_EXE_flashgrep"));
+    let repo = managed
+        .ensure_repo(EnsureRepoParams {
+            repo_path: root.path().into(),
+            storage_root: None,
+            config: RepoConfig::default(),
+            refresh: Default::default(),
+        })
+        .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_flashgrep"))
+            .args([
+                "daemon",
+                "search",
+                "--addr",
+                &repo.addr,
+                "--repo-id",
+                &repo.repo_id,
+                "--freshness",
+                "reconciled",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let renamed = root.path().join("src/renamed file.rs");
+    fs::rename(root.path().join("src/lib.rs"), &renamed).unwrap();
+    fs::write(&renamed, "skip\r\nAfter AFTER\r\nafter").unwrap();
+    let lines = run(&["-i", "-w", "after", "src"]);
+    let counts = run(&["-i", "--count-matches", "after", "src"]);
+    let missing = run(&["before"]);
+    let error = run(&["["]);
+    DaemonClient::new(repo.addr)
+        .send(flashgrep::daemon::protocol::Request::Shutdown)
+        .unwrap();
+    for out in [&lines, &counts, &missing] {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let path = fs::canonicalize(renamed).unwrap();
+    let text = String::from_utf8(lines.stdout).unwrap();
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            format!("{}:2", path.display()),
+            format!("{}:3", path.display())
+        ]
+    );
+    let json: serde_json::Value = serde_json::from_slice(&counts.stdout).unwrap();
+    assert_eq!(json["result"]["results"]["matched_lines"], 2);
+    assert_eq!(json["result"]["results"]["matched_occurrences"], 3);
+    assert!(missing.stdout.is_empty());
+    assert_eq!(error.status.code(), Some(2));
+    assert!(!error.stderr.is_empty());
 }

@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::config::{GitMode, QueryFreshness};
+
 fn default_jsonrpc_version() -> String {
     "2.0".to_string()
 }
@@ -162,7 +164,7 @@ pub struct GlobParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuerySpec {
     #[serde(default)]
-    pub freshness: crate::config::QueryFreshness,
+    pub freshness: QueryFreshness,
     pub pattern: String,
     #[serde(default)]
     pub patterns: Vec<String>,
@@ -209,7 +211,7 @@ pub struct PathScope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConfig {
     #[serde(default)]
-    pub git_mode: crate::config::GitMode,
+    pub git_mode: GitMode,
     #[serde(default)]
     pub tokenizer: TokenizerModeConfig,
     #[serde(default)]
@@ -227,7 +229,7 @@ pub struct RepoConfig {
 impl Default for RepoConfig {
     fn default() -> Self {
         Self {
-            git_mode: crate::config::GitMode::Auto,
+            git_mode: GitMode::Auto,
             tokenizer: TokenizerModeConfig::default(),
             corpus_mode: CorpusModeConfig::default(),
             include_hidden: false,

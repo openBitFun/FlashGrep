@@ -809,6 +809,282 @@ fn mcp_filesystem_and_unborn_workspaces_reconcile_changes_and_offline_restart() 
     }
 }
 
+#[test]
+fn mcp_agent_workflow_tracks_large_workspace_edits_and_edge_case_files() {
+    if !node_is_available() {
+        return;
+    }
+
+    const MODULE_COUNT: usize = 12;
+    const FILES_PER_MODULE: usize = 24;
+    let temp = tempdir().expect("temp dir should exist");
+    let repo_path = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_path).expect("repo dir should exist");
+    std::fs::write(
+        repo_path.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+    )
+    .expect("workspace manifest should be written");
+    std::fs::write(
+        repo_path.join(".gitignore"),
+        "/.flashgrep-index-engine/\n/vendor/\n",
+    )
+    .expect("gitignore should be written");
+
+    for module in 0..MODULE_COUNT {
+        let crate_name = format!("module_{module:02}");
+        let crate_root = repo_path.join("crates").join(&crate_name);
+        let source_root = crate_root.join("src");
+        std::fs::create_dir_all(&source_root).expect("module source dir should exist");
+        std::fs::write(
+            crate_root.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+            ),
+        )
+        .expect("module manifest should be written");
+        std::fs::write(source_root.join("lib.rs"), "// synthetic workspace crate\n")
+            .expect("module root should be written");
+
+        for file in 0..FILES_PER_MODULE {
+            let file_name = format!("component_{file:03}.rs");
+            let file_token = format!("AGENT_FILE_{module:02}_{file:03}");
+            let contents = format!(
+                "pub const SHARED: &str = \"AGENT_BASELINE_SHARED\";\npub const UNIQUE: &str = \"{file_token}\";\n"
+            );
+            std::fs::write(source_root.join(file_name), contents)
+                .expect("source fixture should be written");
+        }
+    }
+    ensure_git_repo_with_head(&repo_path);
+
+    let mut server = McpServerProcess::spawn(&repo_path);
+    let mut stdin = server.child.stdin.take().expect("stdin should be piped");
+    let stdout = server.child.stdout.take().expect("stdout should be piped");
+    let mut stdout = BufReader::new(stdout);
+    let initialized = send_mcp_request(
+        &mut stdin,
+        &mut stdout,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25", "capabilities": {},
+                "clientInfo": { "name": "agent-large-repo-test", "version": "test" } }
+        }),
+    );
+    assert!(initialized.get("error").is_none(), "{initialized}");
+
+    let indexed = mcp_expect_indexed_count(&mut stdin, &mut stdout, "AGENT_BASELINE_SHARED", 288);
+    assert_eq!(
+        indexed["response"]["results"]["file_counts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        288
+    );
+
+    let source_root = repo_path.join("crates/module_00/src");
+    let modified = source_root.join("component_000.rs");
+    let deleted = source_root.join("component_001.rs");
+    let renamed = source_root.join("component_002.rs");
+    let renamed_path = source_root.join("component_renamed.rs");
+    let type_flip = repo_path.join("crates/module_01/src/component_004.rs");
+
+    std::fs::write(&modified, "pub const VALUE: &str = \"AGENT_EDIT_V1\";\n")
+        .expect("first agent edit should be written");
+    std::fs::write(
+        &modified,
+        "pub const VALUE: &str = \"AGENT_EDIT_V2\";\npub const COPY: &str = \"AGENT_EDIT_V2\";\n",
+    )
+    .expect("latest agent edit should replace the earlier edit");
+    std::fs::remove_file(&deleted).expect("agent deletion should succeed");
+    std::fs::rename(&renamed, &renamed_path).expect("agent rename should succeed");
+    std::fs::remove_file(&type_flip).expect("file-to-directory transition should remove file");
+    std::fs::create_dir_all(type_flip.join("nested"))
+        .expect("directory should replace the former file path");
+    std::fs::write(
+        type_flip.join("nested/child.rs"),
+        "pub const VALUE: &str = \"AGENT_TYPE_FLIP_CHILD\";\n",
+    )
+    .expect("replacement child source should be written");
+
+    let new_module = repo_path.join("crates/module_12/src");
+    std::fs::create_dir_all(&new_module).expect("new nested module should be created");
+    std::fs::write(
+        new_module.join("lib.rs"),
+        "AGENT_NEW_FEATURE AGENT_NEW_FEATURE\nAGENT_NEW_FEATURE\n",
+    )
+    .expect("new module source should be written");
+
+    let unicode_path = repo_path.join("crates/模块 with spaces/src/配置.rs");
+    std::fs::create_dir_all(unicode_path.parent().unwrap())
+        .expect("Unicode source directory should be created");
+    std::fs::write(&unicode_path, "AGENT_UNICODE_PATH\n")
+        .expect("Unicode source file should be written");
+
+    let ignored_path = repo_path.join("vendor/generated.rs");
+    std::fs::create_dir_all(ignored_path.parent().unwrap())
+        .expect("ignored source directory should be created");
+    std::fs::write(&ignored_path, "AGENT_IGNORE_FLIP\n")
+        .expect("ignored source file should be written");
+
+    std::fs::write(repo_path.join("binary.dat"), b"AGENT_BINARY_TOKEN\0\n")
+        .expect("binary fixture should be written");
+    std::fs::write(repo_path.join("latin1.txt"), b"AGENT_LATIN1_TOKEN\xff\n")
+        .expect("non-UTF-8 text fixture should be written");
+
+    mcp_expect_indexed_count(&mut stdin, &mut stdout, "AGENT_BASELINE_SHARED", 285);
+    mcp_expect_indexed_count(&mut stdin, &mut stdout, "AGENT_EDIT_V1", 0);
+    mcp_expect_indexed_count(&mut stdin, &mut stdout, "AGENT_EDIT_V2", 2);
+    mcp_expect_indexed_count(&mut stdin, &mut stdout, "AGENT_FILE_00_001", 0);
+    mcp_expect_indexed_count(&mut stdin, &mut stdout, "AGENT_FILE_00_002", 1);
+    mcp_expect_indexed_count(&mut stdin, &mut stdout, "AGENT_TYPE_FLIP_CHILD", 1);
+    mcp_expect_indexed_count(&mut stdin, &mut stdout, "AGENT_NEW_FEATURE", 2);
+    mcp_expect_indexed_count(&mut stdin, &mut stdout, "AGENT_UNICODE_PATH", 1);
+    mcp_expect_indexed_count(&mut stdin, &mut stdout, "AGENT_IGNORE_FLIP", 0);
+    mcp_expect_indexed_count(&mut stdin, &mut stdout, "AGENT_BINARY_TOKEN", 0);
+    mcp_expect_indexed_count(&mut stdin, &mut stdout, "AGENT_LATIN1_TOKEN", 1);
+
+    let renamed_results = mcp_search_response(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "AGENT_FILE_00_002",
+        "published",
+        "count_matches",
+    );
+    let renamed_files = renamed_results["results"]["file_match_counts"]
+        .as_array()
+        .expect("count_matches should include file paths");
+    assert_eq!(renamed_files.len(), 1, "{renamed_results}");
+    assert!(
+        Path::new(renamed_files[0]["path"].as_str().unwrap()).ends_with("component_renamed.rs"),
+        "{renamed_results}"
+    );
+
+    let feature_counts = mcp_search_response(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "AGENT_NEW_FEATURE",
+        "published",
+        "count_matches",
+    );
+    assert_eq!(
+        feature_counts["results"]["matched_lines"], 2,
+        "{feature_counts}"
+    );
+    assert_eq!(
+        feature_counts["results"]["matched_occurrences"], 3,
+        "{feature_counts}"
+    );
+
+    let unicode_results = mcp_search_response(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "AGENT_UNICODE_PATH",
+        "published",
+        "count_matches",
+    );
+    let unicode_files = unicode_results["results"]["file_match_counts"]
+        .as_array()
+        .expect("Unicode match should include its path");
+    assert_eq!(unicode_files.len(), 1, "{unicode_results}");
+    assert!(
+        Path::new(unicode_files[0]["path"].as_str().unwrap()).ends_with("配置.rs"),
+        "{unicode_results}"
+    );
+
+    let mut scoped = search_request(5, "AGENT_BASELINE_SHARED");
+    scoped["params"]["arguments"]["freshness"] = json!("published");
+    scoped["params"]["arguments"]["search_mode"] = json!("count_only");
+    scoped["params"]["arguments"]["global_max_results"] = json!(1024);
+    scoped["params"]["arguments"]["roots"] = json!(["crates/module_00"]);
+    let scoped = send_mcp_request(&mut stdin, &mut stdout, scoped);
+    assert_ne!(scoped["result"]["isError"], Value::Bool(true), "{scoped}");
+    let scoped_results = &scoped["result"]["structuredContent"]["response"]["results"];
+    assert_eq!(scoped_results["matched_lines"], 22, "{scoped}");
+    let scoped_root = std::fs::canonicalize(repo_path.join("crates/module_00"))
+        .expect("scope root should canonicalize");
+    let scoped_paths = scoped_results["file_counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        scoped_paths.iter().all(|path| {
+            std::fs::canonicalize(path).is_ok_and(|path| path.starts_with(&scoped_root))
+        }),
+        "{scoped_paths:?}"
+    );
+
+    std::fs::write(repo_path.join(".gitignore"), "/.flashgrep-index-engine/\n")
+        .expect("agent should be able to unignore generated source");
+    mcp_expect_indexed_count(&mut stdin, &mut stdout, "AGENT_IGNORE_FLIP", 1);
+    std::fs::write(
+        repo_path.join(".gitignore"),
+        "/.flashgrep-index-engine/\n/vendor/\n",
+    )
+    .expect("agent should be able to ignore generated source again");
+    mcp_expect_indexed_count(&mut stdin, &mut stdout, "AGENT_IGNORE_FLIP", 0);
+
+    for pattern in [
+        "AGENT_BASELINE_SHARED",
+        "AGENT_EDIT_V2",
+        "AGENT_FILE_00_002",
+        "AGENT_NEW_FEATURE",
+        "AGENT_IGNORE_FLIP",
+        "AGENT_TYPE_FLIP_CHILD",
+    ] {
+        let indexed = mcp_search_response(
+            &mut stdin,
+            &mut stdout,
+            6,
+            pattern,
+            "reconciled",
+            "count_matches",
+        );
+        let filesystem = mcp_search_response(
+            &mut stdin,
+            &mut stdout,
+            7,
+            pattern,
+            "filesystem",
+            "count_matches",
+        );
+        assert_eq!(
+            indexed["results"]["matched_lines"],
+            filesystem["results"]["matched_lines"],
+            "line count differs from filesystem scan for {pattern}: indexed={indexed}, filesystem={filesystem}"
+        );
+        assert_eq!(
+            indexed["results"]["matched_occurrences"],
+            filesystem["results"]["matched_occurrences"],
+            "occurrence count differs from filesystem scan for {pattern}: indexed={indexed}, filesystem={filesystem}"
+        );
+        let mut indexed_files = indexed["results"]["file_match_counts"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let mut filesystem_files = filesystem["results"]["file_match_counts"]
+            .as_array()
+            .unwrap()
+            .clone();
+        indexed_files.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
+        filesystem_files.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
+        assert_eq!(
+            indexed_files,
+            filesystem_files,
+            "matched file paths differ from filesystem scan for {pattern}: indexed={indexed}, filesystem={filesystem}"
+        );
+    }
+
+    drop(stdin);
+    server.wait_or_kill();
+    shutdown_managed_daemon(&repo_path);
+}
+
 fn mcp_expect_indexed_count(
     stdin: &mut ChildStdin,
     stdout: &mut BufReader<ChildStdout>,
@@ -823,7 +1099,8 @@ fn mcp_expect_indexed_count(
             json!({
                 "jsonrpc": "2.0", "id": 10, "method": "tools/call",
                 "params": { "name": "search_code", "arguments": {
-                    "pattern": pattern, "fixed_strings": true, "search_mode": "count_only", "freshness": "published"
+                    "pattern": pattern, "fixed_strings": true, "search_mode": "count_only",
+                    "freshness": "published", "global_max_results": 1024
                 } }
             }),
         );
@@ -850,6 +1127,28 @@ fn mcp_expect_indexed_count(
     }
 }
 
+fn mcp_search_response(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    id: u64,
+    pattern: &str,
+    freshness: &str,
+    search_mode: &str,
+) -> Value {
+    let mut request = search_request(id, pattern);
+    request["params"]["arguments"]["freshness"] = json!(freshness);
+    request["params"]["arguments"]["search_mode"] = json!(search_mode);
+    request["params"]["arguments"]["global_max_results"] = json!(1024);
+    let response = send_mcp_request(stdin, stdout, request);
+    assert!(response.get("error").is_none(), "{response}");
+    assert_ne!(
+        response["result"]["isError"],
+        Value::Bool(true),
+        "{response}"
+    );
+    response["result"]["structuredContent"]["response"].clone()
+}
+
 fn node_is_available() -> bool {
     Command::new("node")
         .arg("--version")
@@ -873,7 +1172,7 @@ impl McpServerProcess {
     }
 
     fn spawn_inner(repo_path: Option<&Path>, cwd: Option<&Path>) -> Self {
-        let daemon_bin = flashgrep_test_binary();
+        let daemon_bin = env!("CARGO_BIN_EXE_flashgrep");
         let server_js = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("mcp")
             .join("server.js");
@@ -904,21 +1203,6 @@ impl Drop for McpServerProcess {
     fn drop(&mut self) {
         wait_or_kill(&mut self.child);
     }
-}
-
-fn flashgrep_test_binary() -> PathBuf {
-    if let Some(path) = option_env!("CARGO_BIN_EXE_flashgrep") {
-        return PathBuf::from(path);
-    }
-    let binary = if cfg!(windows) {
-        "flashgrep.exe"
-    } else {
-        "flashgrep"
-    };
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("debug")
-        .join(binary)
 }
 
 fn ensure_git_repo_with_head(repo_path: &Path) {
