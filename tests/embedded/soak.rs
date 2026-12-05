@@ -153,8 +153,8 @@ fn exercise(files: usize, duration: Duration) -> Result<()> {
     let ready = Barrier::new(READERS + 1);
     let counters = [const { AtomicUsize::new(0) }; READERS];
     let started = Instant::now();
-    let mut rounds = 0;
-    let mut worst_publish = Duration::ZERO;
+    let mut rounds: usize = 0;
+    let mut batch_times = Vec::new();
     thread::scope(|scope| -> Result<()> {
         for (reader, counter) in counters.iter().enumerate() {
             let (service, id, root, ready, stop) = (&service, &repo_id, &root, &ready, &stop);
@@ -181,6 +181,7 @@ fn exercise(files: usize, duration: Duration) -> Result<()> {
         let _stop = StopOnDrop(&stop);
         ready.wait();
         let mut report = Instant::now();
+        let mut previous_reads = [0; READERS];
         while rounds < 4 || started.elapsed() < duration {
             assert!(
                 !stop.load(Ordering::Acquire),
@@ -201,13 +202,21 @@ fn exercise(files: usize, duration: Duration) -> Result<()> {
                 );
                 thread::sleep(Duration::from_millis(100));
             }
-            worst_publish = worst_publish.max(editing.elapsed());
+            batch_times.push(editing.elapsed());
             rounds += 1;
             if report.elapsed() >= Duration::from_secs(60) {
+                let reads = counters.each_ref().map(|c| c.load(Ordering::Relaxed));
+                for (reader, &count) in reads.iter().enumerate() {
+                    assert!(
+                        count > previous_reads[reader],
+                        "reader {reader} made no progress over {:?}",
+                        report.elapsed()
+                    );
+                }
+                previous_reads = reads;
                 eprintln!(
-                    "SOAK progress seconds={} rounds={rounds} reads={:?}",
-                    started.elapsed().as_secs(),
-                    counters.each_ref().map(|c| c.load(Ordering::Relaxed))
+                    "SOAK progress seconds={} rounds={rounds} reads={reads:?}",
+                    started.elapsed().as_secs()
                 );
                 report = Instant::now();
             }
@@ -224,10 +233,12 @@ fn exercise(files: usize, duration: Duration) -> Result<()> {
         if rounds % 2 == 1 { dirty } else { clean }
     );
     service.shutdown();
+    batch_times.sort_unstable();
     eprintln!(
-        "SOAK passed files={files} seconds={} rounds={rounds} reads={reads:?} max_batch_ms={}",
+        "SOAK passed files={files} seconds={} rounds={rounds} reads={reads:?} p95_batch_ms={} max_batch_ms={}",
         elapsed.as_secs(),
-        worst_publish.as_millis()
+        batch_times[(rounds * 95).div_ceil(100) - 1].as_millis(),
+        batch_times[rounds - 1].as_millis()
     );
     Ok(())
 }

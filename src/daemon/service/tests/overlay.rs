@@ -1610,35 +1610,29 @@ fn watcher_reconciles_mixed_directory_operation_sequences() {
     remove_sequence_file(&first);
     write_sequence_token(&second, "SEQ_DIR_SECOND_MOD_1");
     write_sequence_token(&third, "SEQ_DIR_THIRD_NEW_1");
-    let _ = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_FIRST_BASE", 0);
-    let status = wait_for_dirty_stats(&service, &repo_id, 1, 1, 1);
-    assert_exact_dirty_stats(&status, 1, 1, 1);
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_1", 1);
-    assert_exact_dirty_stats(&status, 1, 1, 1);
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_THIRD_NEW_1", 1);
-    assert_exact_dirty_stats(&status, 1, 1, 1);
+    wait_for_dirty_stats(&service, &repo_id, 1, 1, 1);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_FIRST_BASE", 0);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_1", 1);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_THIRD_NEW_1", 1);
 
     write_sequence_token(&first, "SEQ_DIR_FIRST_BASE");
     write_sequence_token(&second, "SEQ_DIR_SECOND_MOD_2");
     remove_sequence_file(&third);
     write_sequence_token(&fourth, "SEQ_DIR_FOURTH_NEW_1");
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_FIRST_BASE", 1);
-    assert_exact_dirty_stats(&status, 1, 0, 1);
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_1", 0);
-    assert_exact_dirty_stats(&status, 1, 0, 1);
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_2", 1);
-    assert_exact_dirty_stats(&status, 1, 0, 1);
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_THIRD_NEW_1", 0);
-    assert_exact_dirty_stats(&status, 1, 0, 1);
+    // The watcher may publish these four filesystem operations in separate batches.
+    wait_for_dirty_stats(&service, &repo_id, 1, 0, 1);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_FIRST_BASE", 1);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_1", 0);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_2", 1);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_THIRD_NEW_1", 0);
     let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_FOURTH_NEW_1", 1);
     assert_exact_dirty_stats(&status, 1, 0, 1);
 
     write_sequence_token(&second, "SEQ_DIR_SECOND_BASE");
     remove_sequence_file(&fourth);
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_2", 0);
-    assert_exact_dirty_stats(&status, 0, 0, 0);
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_BASE", 1);
-    assert_exact_dirty_stats(&status, 0, 0, 0);
+    wait_for_dirty_stats(&service, &repo_id, 0, 0, 0);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_2", 0);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_BASE", 1);
     let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_FOURTH_NEW_1", 0);
     assert_exact_dirty_stats(&status, 0, 0, 0);
 }

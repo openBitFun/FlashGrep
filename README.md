@@ -331,6 +331,10 @@ cargo clippy --all-targets --all-features
 cargo test --all-targets --all-features
 ```
 
+The CI workflow runs a short concurrent search test on each platform. For a sustained run, choose **Run workflow** and set `soak_minutes` to 30, 120, or 240. Each runner builds a downstream project from the packaged crate, indexes 200,000 generated Rust files, then runs four search threads while a writer edits, creates, deletes, and renames files. The job summary includes verified reads, completed edit batches, and the 95th percentile and maximum time from starting a batch to observing its exact results. The duration starts after indexing.
+
+To run the same 30-minute test locally, run `cargo fetch --locked` followed by `python scripts/test-crate-consumer.py --soak`.
+
 The project uses GitHub Actions to build release binaries for Linux, macOS, and Windows and to assemble the MCP distribution bundle. Push a version tag such as `v0.2.20` to publish GitHub release assets through the [build-packages workflow](https://github.com/openBitFun/FlashGrep/actions/workflows/build-packages.yml).
 
 When changing execution paths, keep one clear primary path. Compatibility branches should exist only when they represent a real external constraint; the index engine and daemon are deliberately organized around a single published workspace view.
