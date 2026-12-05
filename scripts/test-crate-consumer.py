@@ -44,7 +44,6 @@ with tempfile.TemporaryDirectory() as tmp:
         tail = deque(maxlen=100)
         passed = None
         running_workload = False
-        full_scans = 0
         with subprocess.Popen(command, cwd=consumer, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, errors="replace",
                               env={**os.environ, "FLASHGREP_LOG_FULL_SCANS": "1"}) as test:
@@ -57,15 +56,14 @@ with tempfile.TemporaryDirectory() as tmp:
                 elif running_workload and line.startswith("flashgrep[workspace-scan]") and (
                     "scopes=None " in line or " files=200000 " in line
                 ):
-                    full_scans += 1
-                if line.startswith(("SOAK ", "   Compiling ", "test result:", "flashgrep[workspace-scan]")) or "panicked at" in line:
+                    test.terminate()
+                    raise SystemExit("Full workspace scan during callback-driven edits:\n" + line)
+                if line.startswith(("SOAK ", "   Compiling ", "test result:", "flashgrep[workspace-scan]", "flashgrep[workspace-scan-trigger]")) or "panicked at" in line:
                     print(line, end="", flush=True)
                 if line.startswith("SOAK passed "):
                     passed = line.strip()
             if test.wait() or not passed:
                 raise SystemExit("".join(tail))
-        if full_scans:
-            raise SystemExit(f"{full_scans} full workspace scans during callback-driven edits")
         if summary := os.getenv("GITHUB_STEP_SUMMARY"):
             with open(summary, "a", encoding="utf-8") as report:
                 print(passed, file=report)
