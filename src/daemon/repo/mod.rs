@@ -886,6 +886,7 @@ struct RepoState {
     overlay_head_commit: Option<String>,
     overlay_base_manifest_id: Option<String>,
     base_manifest_id: Option<String>,
+    cached_head_count: usize,
     base_delta_depth: u32,
     base_delta_bytes: u64,
     base_delete_segment_count: usize,

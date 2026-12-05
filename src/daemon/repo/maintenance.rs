@@ -196,13 +196,6 @@ impl RepoRuntime {
             self.set_last_error(Some(format!("background workspace poll failed: {error}")));
         } else {
             self.set_probe_healthy(true);
-            if !event_driven_probe {
-                self.maintenance_worker
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .full_reconcile_due_at = Some(Instant::now() + probe_interval);
-            }
         }
         self.schedule_workspace_probe(if stranded {
             STRANDED_RECOVERY_PROBE_INTERVAL
@@ -211,6 +204,14 @@ impl RepoRuntime {
         } else {
             probe_interval
         });
+    }
+
+    pub(super) fn record_full_reconcile_deadline(&self) {
+        self.maintenance_worker
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .full_reconcile_due_at = Some(Instant::now() + self.workspace_probe_interval());
     }
 
     pub(super) fn schedule_maintenance(&self, reasons: u32) {
@@ -356,12 +357,18 @@ mod tests {
             Arc::new(|_| {}),
         )
         .unwrap();
-        runtime.build_base_snapshot().unwrap();
         // Drive the real worker synchronously; notifications are admitted explicitly.
         runtime
             .workspace_watcher_active
             .store(true, Ordering::Relaxed);
+        runtime.build_base_snapshot().unwrap();
+        // Building synchronously already reconciled the whole workspace.
+        let built_revision = runtime.workspace_progress_snapshot().reconciled_revision;
         runtime.run_workspace_probe_maintenance();
+        assert_eq!(
+            runtime.workspace_progress_snapshot().reconciled_revision,
+            built_revision
+        );
         let periodic_due = runtime
             .maintenance_worker
             .0

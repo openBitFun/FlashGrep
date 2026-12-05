@@ -165,16 +165,14 @@ pub(crate) fn scan_workspace_scopes(
     scopes: Option<&[PathBuf]>,
     storage_root: Option<&Path>,
     options: ScanOptions,
-) -> Result<Vec<RepositoryFile>> {
+) -> Result<Vec<PathBuf>> {
     let walker = build_walker_from_options(root, storage_root, &options, scopes)?;
     let mut files = Vec::new();
     for entry in walker.build() {
         let entry = entry?;
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
-        if let Some(file) = repository_file(entry.path(), files.len(), options.max_file_size)? {
-            files.push(file);
+        if entry.file_type().is_some_and(|t| t.is_file()) {
+            // Callers check current metadata and size when inspecting the file.
+            files.push(entry.into_path());
         }
     }
     Ok(files)

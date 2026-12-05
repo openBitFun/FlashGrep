@@ -405,7 +405,6 @@ impl RepoRuntime {
         };
         let mut visible: HashSet<String> = files
             .into_iter()
-            .map(|f| f.path)
             .filter(|path| in_scope(path))
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
@@ -441,7 +440,9 @@ impl RepoRuntime {
         scopes: Option<&[PathBuf]>,
     ) -> Result<DirtyPathSet> {
         let root = &self.build_config.repo_path;
+        let started = std::time::Instant::now();
         let visible = self.workspace_inventory_paths(scopes)?;
+        let inventory_time = started.elapsed();
         let mut dirty = self.classify_paths_against_base_snapshot_with_verification(
             visible.iter().cloned(),
             scopes.is_some(),
@@ -480,6 +481,16 @@ impl RepoRuntime {
                     "flashgrep: could not checkpoint disposable worktree observations: {error}"
                 );
             }
+        }
+        let elapsed = started.elapsed();
+        if elapsed.as_secs() >= 1 {
+            eprintln!(
+                "flashgrep[slow-workspace-scan] scopes={:?} files={} inventory_ms={} total_ms={}",
+                scopes.map(<[_]>::len),
+                visible.len(),
+                inventory_time.as_millis(),
+                elapsed.as_millis(),
+            );
         }
         Ok(dirty)
     }
@@ -530,6 +541,7 @@ impl RepoRuntime {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
+        let storage_root = self.normalized_storage_root();
         let classify = |path: String| -> Result<_> {
             let Some(logical) = self.logical_repo_path(Path::new(&path)) else {
                 return Ok((None, None));
@@ -540,7 +552,7 @@ impl RepoRuntime {
                 Path::new(&path),
                 Some(&self.build_config.storage_root),
                 self.build_config.include_hidden,
-            ) && !self.is_storage_path(Path::new(&path));
+            ) && !Path::new(&path).starts_with(&storage_root);
             let metadata = if eligible {
                 crate::files::workspace_file_metadata(root, Path::new(&path))?
                     .filter(|m| m.len() <= self.build_config.max_file_size)

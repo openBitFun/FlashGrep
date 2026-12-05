@@ -191,10 +191,28 @@ fn exercise(files: usize, duration: Duration) -> Result<()> {
             let expected = if changed { &dirty } else { &clean };
             let editing = Instant::now();
             change_workspace(&root, changed)?;
+            let mut last_diagnostic = Instant::now();
             loop {
                 let actual = hits(&service, published.clone())?;
                 if &actual == expected {
                     break;
+                }
+                if last_diagnostic.elapsed() >= Duration::from_secs(10) {
+                    let Response::RepoStatus { status } =
+                        service.request(Request::GetRepoStatus {
+                            params: RepoRef {
+                                repo_id: repo_id.clone(),
+                            },
+                        })?
+                    else {
+                        panic!("expected repository status");
+                    };
+                    eprintln!(
+                        "SOAK waiting round={rounds} elapsed_ms={} matched={} progress={:?} pending={} error={:?}",
+                        editing.elapsed().as_millis(), actual.len(), status.workspace_progress,
+                        status.workspace_probe_pending, status.last_error,
+                    );
+                    last_diagnostic = Instant::now();
                 }
                 assert!(
                     editing.elapsed() < Duration::from_secs(300),

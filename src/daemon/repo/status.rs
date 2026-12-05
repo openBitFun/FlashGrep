@@ -21,6 +21,7 @@ impl Default for RepoState {
             overlay_base_manifest_id: None,
             base_manifest_id: None,
             base_delta_depth: 0,
+            cached_head_count: 0,
             base_delta_bytes: 0,
             base_delete_segment_count: 0,
             base_foundation_bytes: 0,
@@ -62,8 +63,7 @@ impl RepoRuntime {
             base_delta_depth: state.base_delta_depth,
             base_delta_bytes: state.base_delta_bytes,
             base_advance_target_head,
-            cached_head_count: WorkspaceBaseSnapshotIndex::cached_manifest_ids(&self.build_config)
-                .len(),
+            cached_head_count: state.cached_head_count,
             base_compaction_recommended: (state.base_delta_depth > 1
                 && state.base_delta_depth as usize > self.base_delta_max_segments)
                 || (state.base_delete_segment_count > 1

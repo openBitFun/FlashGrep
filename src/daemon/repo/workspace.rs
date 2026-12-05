@@ -304,6 +304,7 @@ impl RepoRuntime {
                 } else {
                     self.finish_workspace_probe_without_overlay_change(Some(snapshot_key));
                 }
+                self.record_full_reconcile_deadline();
                 on_progress(IndexProgress::new(
                     IndexProgressPhase::RefreshingOverlay,
                     format!("Published workspace overlay refresh for {refreshed_paths} path(s)"),
@@ -373,6 +374,7 @@ impl RepoRuntime {
                 } else {
                     self.finish_workspace_probe_without_overlay_change(Some(snapshot_key));
                 }
+                self.record_full_reconcile_deadline();
                 Ok(true)
             }
             Ok(None) => {
@@ -396,20 +398,31 @@ impl RepoRuntime {
     }
 
     pub(super) fn probe_workspace_overlay_from_events(&self) -> Result<bool> {
-        let result = self.probe_workspace_event_batch();
-        if result.is_err() {
-            // A failed scan may not have reached the dirty catalog. Do not let
-            // a later, unrelated event replace the consumed batch's recovery.
-            self.enqueue_full_workspace_probe();
+        let events = self.take_workspace_events();
+        let scoped = events.use_fast_path();
+        let result = if scoped {
+            self.probe_workspace_event_batch(&events)
+        } else {
+            self.probe_workspace_overlay()
+        };
+        if let Err(error) = &result {
+            // A concurrent edit can interrupt a content read. Retry the complete
+            // consumed scope together with any newer, already queued events.
+            if scoped
+                && matches!(error, AppError::Io(e) if e.kind() == std::io::ErrorKind::Interrupted)
+            {
+                self.enqueue_workspace_events(events.candidate_paths.into_iter().collect(), false);
+            } else {
+                self.enqueue_full_workspace_probe();
+            }
         }
         result
     }
 
-    fn probe_workspace_event_batch(&self) -> Result<bool> {
-        let events = self.take_workspace_events();
-        if !events.use_fast_path() {
-            return self.probe_workspace_overlay();
-        }
+    fn probe_workspace_event_batch(
+        &self,
+        events: &super::watch::WorkspaceEventBuffer,
+    ) -> Result<bool> {
         let _discovery = self
             .workspace_discovery_lock
             .lock()
@@ -417,9 +430,10 @@ impl RepoRuntime {
         record_probe_mode_for_test("fast");
         match self.current_base_snapshot_key() {
             Ok(Some(snapshot_key)) => {
-                let plan = match self
-                    .plan_overlay_update_from_event_probe(events.candidate_paths, events.revision)?
-                {
+                let plan = match self.plan_overlay_update_from_event_probe(
+                    events.candidate_paths.iter().cloned(),
+                    events.revision,
+                )? {
                     Some(plan) => Some(plan),
                     None if self.dirty_catalog_pending_paths().is_empty()
                         && self.snapshot_published_overlay_paths()?.is_some() =>

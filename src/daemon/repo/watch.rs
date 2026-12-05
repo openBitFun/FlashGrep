@@ -263,7 +263,7 @@ impl RepoRuntime {
         self.enqueue_workspace_events(Vec::new(), true);
     }
 
-    fn enqueue_workspace_events(&self, paths: Vec<PathBuf>, full_probe_required: bool) {
+    pub(super) fn enqueue_workspace_events(&self, paths: Vec<PathBuf>, full_probe_required: bool) {
         let mut buffer = match self.workspace_event_buffer.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),

@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as tmp:
                               stderr=subprocess.STDOUT, text=True, errors="replace") as test:
             for line in test.stdout:
                 tail.append(line)
-                if line.startswith(("SOAK ", "   Compiling ", "test result:")) or "panicked at" in line:
+                if line.startswith(("SOAK ", "   Compiling ", "test result:", "flashgrep[slow-workspace-scan]")) or "panicked at" in line:
                     print(line, end="", flush=True)
                 if line.startswith("SOAK passed "):
                     passed = line.strip()

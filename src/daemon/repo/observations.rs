@@ -96,17 +96,35 @@ impl WorktreeObservations {
         }
         // One read serves both corpus eligibility and content comparison.
         let read_started = SystemTime::now();
-        let file = fs::File::open(path)?;
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok((None, None))
+            }
+            Err(error) => return Err(error.into()),
+        };
         let mut bytes = Vec::with_capacity(metadata.len().min(max_size) as usize + 1);
         (&file)
             .take(max_size.saturating_add(1))
             .read_to_end(&mut bytes)?;
-        let after = FileStamp::from_metadata(&file.metadata()?);
-        if stamp != after || bytes.len() as u64 != metadata.len() {
-            return Err(AppError::InvalidIndex(format!(
-                "file changed during workspace observation: {}",
-                path.display()
-            )));
+        let stamp_changed = match stamp {
+            Some(before) => FileStamp::from_metadata(&file.metadata()?) != Some(before),
+            None => false,
+        };
+        if stamp_changed || bytes.len() as u64 != metadata.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                format!(
+                    "file changed during workspace observation: {}",
+                    path.display()
+                ),
+            )
+            .into());
         }
         let text = bytes.len() as u64 <= max_size && !bytes[..bytes.len().min(8192)].contains(&0);
         let crc = if text { crc32fast::hash(&bytes) } else { 0 };
@@ -180,7 +198,7 @@ fn content_hash(crc: u32, text: bool) -> Option<[u8; 32]> {
     })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -232,11 +250,29 @@ mod tests {
         let stale = fs::metadata(&path).unwrap();
         fs::write(&path, "longer contents\n").unwrap();
         let mut cache = WorktreeObservations::default();
-        assert!(cache
-            .content("file.txt", &path, &stale, false, 1024)
-            .is_err());
+        assert!(matches!(
+            cache.content("file.txt", &path, &stale, false, 1024),
+            Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted
+        ));
         assert!(cache.entries.is_empty());
     }
+    #[test]
+    fn file_removed_between_stat_and_open_has_no_content() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("removed.rs");
+        fs::write(&path, "text").unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let cache = WorktreeObservations::default();
+        assert_eq!(
+            cache
+                .inspect("removed.rs", &path, &metadata, true, 1024)
+                .unwrap(),
+            (None, None)
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn force_observation_bypasses_cache_and_binary_transition_is_visible() {
         let root = tempfile::tempdir().unwrap();
@@ -265,6 +301,7 @@ mod tests {
             .unwrap()
             .is_none());
     }
+    #[cfg(unix)]
     #[test]
     fn checkpoint_retries_failure_and_skips_unchanged_observations() {
         let root = tempfile::tempdir().unwrap();
@@ -299,6 +336,7 @@ mod tests {
         assert!(loaded.entries.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn corrupt_or_foreign_cache_is_disposable() {
         let root = tempfile::tempdir().unwrap();
