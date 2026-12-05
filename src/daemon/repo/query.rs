@@ -643,6 +643,13 @@ mod freshness_tests {
         // A real watcher can independently schedule a probe during the query.
         runtime.drop_workspace_overlay_reader_for_tests();
         assert!(!runtime.workspace_probe_pending());
+        assert!(runtime
+            .maintenance_worker
+            .0
+            .lock()
+            .unwrap()
+            .workspace_probe_due_at
+            .is_none());
 
         let mut search = request(QueryFreshness::Published);
         search.query.regex_pattern = "BASE_TOKEN".into();
@@ -652,6 +659,13 @@ mod freshness_tests {
         assert_eq!(response.results.matched_lines, 1);
         assert_eq!(response.status.phase, RepoPhase::ReadyClean);
         assert!(!runtime.workspace_probe_pending());
+        assert!(runtime
+            .maintenance_worker
+            .0
+            .lock()
+            .unwrap()
+            .workspace_probe_due_at
+            .is_none());
     }
 
     #[test]

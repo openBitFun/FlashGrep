@@ -527,34 +527,6 @@ impl RepoManager {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_overlay_publication_failpoint_for_tests(
-        &self,
-        repo_id: &str,
-        failpoint: OverlayPublicationFailpoint,
-    ) -> Result<()> {
-        let runtime = self.repo(repo_id)?;
-        let mut slot = match runtime.overlay_publication_failpoint.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *slot = Some(failpoint);
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn overlay_publication_failpoint_pending_for_tests(
-        &self,
-        repo_id: &str,
-    ) -> Result<bool> {
-        let runtime = self.repo(repo_id)?;
-        let slot = match runtime.overlay_publication_failpoint.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        Ok(slot.is_some())
-    }
-
-    #[cfg(test)]
     pub(crate) fn has_base_snapshot_engine_for_tests(&self, repo_id: &str) -> Result<bool> {
         let runtime = self.repo(repo_id)?;
         let slot = match runtime.base_snapshot_engine.lock() {
@@ -627,6 +599,31 @@ impl RepoManager {
         let id = self.next_task_id.fetch_add(1, Ordering::Relaxed) + 1;
         format!("task-{id}")
     }
+}
+
+#[cfg(test)]
+pub(crate) fn interrupt_overlay_publication_for_tests(
+    config: BuildConfig,
+    failpoint: OverlayPublicationFailpoint,
+    edit: impl FnOnce(),
+) {
+    // No background publisher can consume the failpoint or repair the overlay
+    // before the next service opens the on-disk state.
+    let runtime = RepoRuntime::new(
+        config.repo_path.to_string_lossy().into_owned(),
+        config,
+        Default::default(),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    runtime.build_base_snapshot().unwrap();
+    edit();
+    *runtime.overlay_publication_failpoint.lock().unwrap() = Some(failpoint);
+    let error = runtime.refresh(true).unwrap_err();
+    assert!(
+        matches!(error, AppError::Protocol(ref msg) if msg == "injected overlay publication interruption"),
+        "{failpoint:?}: {error}"
+    );
 }
 
 fn claim_workspace_storage_root(build_config: &BuildConfig) -> Result<()> {

@@ -503,6 +503,35 @@ mod publication_tests {
     }
 
     #[test]
+    fn no_change_refresh_preserves_published_overlay_artifacts() {
+        let repo = crate::test_support::TestRepo::new();
+        repo.write("tracked.rs", "BASE\n");
+        repo.init_git();
+        repo.commit_all("base");
+        let runtime = RepoRuntime::new(
+            "repo".into(),
+            repo.build_config(),
+            Default::default(),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        runtime.build_base_snapshot().unwrap();
+        repo.write("tracked.rs", "PUBLISHED\n");
+        let status = runtime.refresh(true).unwrap();
+        assert_eq!(status.dirty_files.modified, 1);
+        runtime.checkpoint_workspace_overlay_for_shutdown().unwrap();
+        let before = runtime.status_snapshot().overlay.unwrap();
+        let catalog = status.storage_root.join("dirty-catalog.json");
+        let before_catalog = fs::read(&catalog).unwrap();
+
+        let after = runtime.refresh(true).unwrap().overlay.unwrap();
+        assert_eq!(after.committed_seq_no, before.committed_seq_no);
+        assert_eq!(after.last_seq_no, before.last_seq_no);
+        assert_eq!(after.active_segments, before.active_segments);
+        assert_eq!(fs::read(catalog).unwrap(), before_catalog);
+    }
+
+    #[test]
     fn visible_publication_survives_catalog_failure_and_checkpoint_retries() {
         let temp = tempfile::tempdir().unwrap();
         let runtime = runtime(&temp);

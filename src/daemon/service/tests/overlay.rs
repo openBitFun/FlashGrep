@@ -17,34 +17,20 @@ fn overlay_publication_boundaries_recover_exactly_after_restart() {
         fs::write(&tracked, "const VALUE: &str = \"BOUNDARY_BASE\";\n")
             .expect("base write should succeed");
 
-        let service = DaemonService::new();
-        let (repo_id, _) = open_repo(&service, repo_path.clone());
-        build_repo(&service, &repo_id);
-        wait_for_status(&service, &repo_id, |status| {
-            matches!(status.phase, crate::daemon::protocol::RepoPhase::ReadyClean)
-        });
-
+        fs::write(repo_path.join(".gitignore"), "/.flashgrep-index-engine/\n").unwrap();
+        ensure_git_repo_with_head(&repo_path);
+        let config = crate::daemon::workspace_location::resolve_repo_config(
+            repo_path.clone(),
+            None,
+            RepoConfig::default(),
+        )
+        .unwrap();
         let marker = format!("BOUNDARY_DIRTY_{index}");
-        fs::write(&tracked, format!("const VALUE: &str = \"{marker}\";\n"))
-            .expect("dirty write should succeed");
-        service
-            .repos
-            .set_overlay_publication_failpoint_for_tests(&repo_id, failpoint)
-            .expect("failpoint should install");
-        // A publication interruption is now returned to the caller. A watcher
-        // may consume this failpoint first, in which case refresh repairs it.
-        let _ = service.handle_request_only(Request::RefreshRepo {
-            params: crate::daemon::protocol::RefreshRepoParams {
-                repo_id: repo_id.clone(),
-                force: true,
-            },
-        });
-        assert!(!service
-            .repos
-            .overlay_publication_failpoint_pending_for_tests(&repo_id)
-            .expect("failpoint state should be readable"));
-        service.shutdown_all();
-        drop(service);
+        crate::daemon::repo::interrupt_overlay_publication_for_tests(
+            config.build_config,
+            failpoint,
+            || fs::write(&tracked, format!("const VALUE: &str = \"{marker}\";\n")).unwrap(),
+        );
 
         let restarted = DaemonService::new();
         let (reopened_repo_id, _) = open_repo(&restarted, repo_path.clone());
@@ -95,45 +81,6 @@ fn refresh_workspace_rebuilds_workspace_overlay_engine() {
     assert_exact_dirty_stats(&status, 1, 0, 0);
 
     wait_for_workspace_overlay_match_count(&repo_path, "DIRTY_OVERLAY_ENGINE", 1);
-}
-
-#[test]
-fn no_change_refresh_preserves_published_overlay_artifacts() {
-    let _serial = daemon_test_serial();
-    let service = DaemonService::new();
-    let temp = tempdir().expect("temp dir should succeed");
-    let repo_path = temp.path().join("repo");
-    fs::create_dir_all(&repo_path).expect("repo dir should succeed");
-    let tracked = repo_path.join("tracked.rs");
-    fs::write(&tracked, "const NAME: &str = \"BASE\";\n").expect("write should succeed");
-    ensure_git_repo_with_head(&repo_path);
-
-    let (repo_id, _) = open_repo(&service, repo_path.clone());
-    build_repo(&service, &repo_id);
-    fs::write(&tracked, "const NAME: &str = \"PUBLISHED\";\n").expect("rewrite should succeed");
-    let _ = refresh_repo(&service, &repo_id, true);
-    let status = wait_for_status(&service, &repo_id, |status| {
-        status.dirty_files.modified == 1 && status.overlay.is_some()
-    });
-    let before_overlay = status.overlay.expect("overlay status");
-    let catalog_path = PathBuf::from(&status.storage_root).join("dirty-catalog.json");
-    let before_catalog = fs::read(&catalog_path).expect("read dirty catalog");
-
-    let after = refresh_repo(&service, &repo_id, true);
-    let after_overlay = after.overlay.expect("overlay status after refresh");
-    assert_eq!(
-        after_overlay.committed_seq_no,
-        before_overlay.committed_seq_no
-    );
-    assert_eq!(after_overlay.last_seq_no, before_overlay.last_seq_no);
-    assert_eq!(
-        after_overlay.active_segments,
-        before_overlay.active_segments
-    );
-    assert_eq!(
-        fs::read(catalog_path).expect("read catalog after refresh"),
-        before_catalog
-    );
 }
 
 #[test]

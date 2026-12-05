@@ -76,15 +76,15 @@ fn serve_writes_and_removes_state_file() {
 }
 
 #[test]
-fn replacing_state_file_keeps_open_readers_on_their_complete_record() {
+fn publishing_state_replaces_the_record_without_modifying_its_previous_contents() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("daemon-state.json");
     write_state_file(&path, "127.0.0.1:41001").unwrap();
-    let reader = fs::File::open(&path).unwrap();
+    let previous = temp.path().join("previous.json");
+    fs::hard_link(&path, &previous).unwrap();
 
     write_state_file(&path, "127.0.0.1:41002").unwrap();
-    let original: DaemonStateFile = serde_json::from_reader(reader).unwrap();
-    assert_eq!(original.addr, "127.0.0.1:41001");
+    assert_eq!(read_state_file(&previous).unwrap().addr, "127.0.0.1:41001");
     assert_eq!(read_state_file(&path).unwrap().addr, "127.0.0.1:41002");
 }
 
