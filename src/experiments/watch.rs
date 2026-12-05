@@ -106,9 +106,9 @@ fn scoped_keys<T>(map: &BTreeMap<String, T>, root: &Path, scopes: &[PathBuf]) ->
         let Ok(relative) = scope.strip_prefix(root) else {
             continue;
         };
-        let relative = relative.to_string_lossy();
-        if map.contains_key(relative.as_ref()) {
-            keys.insert(relative.to_string());
+        let relative = crate::path_utils::logical_path_string(relative);
+        if map.contains_key(&relative) {
+            keys.insert(relative.clone());
         }
         let prefix = format!("{relative}/");
         keys.extend(
@@ -160,12 +160,12 @@ fn inventory(config: &BuildConfig, scopes: &[PathBuf]) -> Result<BTreeMap<String
             match stamp(entry.path()) {
                 Ok(value) if value.size <= config.max_file_size => {
                     files.insert(
-                        entry
-                            .path()
-                            .strip_prefix(&config.repo_path)
-                            .map_err(error)?
-                            .to_string_lossy()
-                            .into_owned(),
+                        crate::path_utils::logical_path_string(
+                            entry
+                                .path()
+                                .strip_prefix(&config.repo_path)
+                                .map_err(error)?,
+                        ),
                         value,
                     );
                 }

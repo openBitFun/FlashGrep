@@ -16,7 +16,7 @@ impl FileStamp {
     // Two same-size writes in a single filesystem clock tick can have an
     // identical stamp. Only save a fingerprint taken after the file's ctime
     // second has passed, leaving one full second for coarse kernel clocks.
-    fn can_cache_at(self, read_started: SystemTime) -> bool {
+    pub(super) fn can_cache_at(self, read_started: SystemTime) -> bool {
         let Ok(ctime_secs) = u64::try_from(self.5) else {
             return false;
         };

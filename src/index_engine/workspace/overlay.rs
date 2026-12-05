@@ -741,17 +741,14 @@ fn build_delete_keys(repo_id: &RepoId, repo_root: &Path, paths: &[String]) -> Re
 
 fn doc_key_for_path(repo_id: &RepoId, repo_root: &Path, path: &str) -> Result<DocKey> {
     let absolute_path = PathBuf::from(path);
-    let logical_path = absolute_path
-        .strip_prefix(repo_root)
-        .map_err(|_| {
-            AppError::Protocol(format!(
-                "path {} is not under repo root {}",
-                absolute_path.display(),
-                repo_root.display()
-            ))
-        })?
-        .to_string_lossy()
-        .into_owned();
+    let relative = absolute_path.strip_prefix(repo_root).map_err(|_| {
+        AppError::Protocol(format!(
+            "path {} is not under repo root {}",
+            absolute_path.display(),
+            repo_root.display()
+        ))
+    })?;
+    let logical_path = crate::path_utils::logical_path_string(relative);
 
     Ok(DocKey {
         repo_id: repo_id.clone(),

@@ -227,13 +227,8 @@ fn mcp_default_repo_from_subdirectory_reuses_git_root_storage() {
     );
     let search_payload = &search["result"]["structuredContent"];
     assert_eq!(
-        search_payload["requested_root"],
-        Value::String(
-            std::fs::canonicalize(&src_path)
-                .expect("subdirectory should canonicalize")
-                .to_string_lossy()
-                .into_owned()
-        )
+        std::fs::canonicalize(search_payload["requested_root"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&src_path).unwrap()
     );
     assert!(
         search_payload["index_task"]["task_id"].is_string(),

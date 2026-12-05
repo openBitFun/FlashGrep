@@ -174,11 +174,15 @@ pub(super) fn resolve_base_snapshot_build(
 }
 
 pub(super) fn base_snapshot_config_fingerprint(build_config: &BuildConfig) -> String {
-    format!(
+    let fingerprint = format!(
         "{}-{}",
         build_config_fingerprint(build_config),
         SEGMENT_SCHEMA_FINGERPRINT
-    )
+    );
+    // Older Windows snapshots may contain native separators in document keys.
+    #[cfg(windows)]
+    let fingerprint = format!("{fingerprint}-paths2");
+    fingerprint
 }
 
 pub(super) fn reusable_snapshot_metadata(

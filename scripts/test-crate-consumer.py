@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory() as tmp:
     target_dir = Path(metadata["target_directory"])
     package, = metadata["packages"]
     subprocess.run(
-        ["cargo", "package", "--locked", "--no-verify", "--allow-dirty"], cwd=root, check=True,
+        ["cargo", "package", "--locked", "--offline", "--no-verify", "--allow-dirty"], cwd=root, check=True,
     )
     archive = target_dir / "package" / f'{package["name"]}-{package["version"]}.crate'
     subprocess.run(["tar", "-xf", str(archive)], cwd=consumer, check=True)

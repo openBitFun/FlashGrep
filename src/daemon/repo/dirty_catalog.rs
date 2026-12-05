@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     thread,
     time::Duration,
@@ -14,7 +14,7 @@ use crate::{error::Result, fs_atomic::replace_file, worktree_diff::DirtyPathKind
 
 use super::{DirtyPathSet, DirtyStats, RepoRuntime};
 
-const DIRTY_CATALOG_VERSION: u32 = 3;
+const DIRTY_CATALOG_VERSION: u32 = 4;
 const LEGACY_DIRTY_CATALOG_VERSION: u32 = 1;
 const DIRTY_CATALOG_PERSIST_RETRY_ATTEMPTS: usize = 20;
 const DIRTY_CATALOG_PERSIST_RETRY_DELAY_MS: u64 = 50;
@@ -35,6 +35,8 @@ pub(super) struct ObservedFileVersion {
     modified_at_nanos: Option<u64>,
     #[serde(default)]
     identity: Option<super::observations::FileStamp>,
+    #[serde(default)]
+    content_crc: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +79,7 @@ struct CompactDirtyCatalogFileEntry(
     DirtyCatalogState,
     Option<u64>,
     #[serde(default)] Option<super::observations::FileStamp>,
+    #[serde(default)] Option<u32>,
 );
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,7 +105,7 @@ impl DirtyCatalog {
         };
         if !matches!(
             parsed.version,
-            DIRTY_CATALOG_VERSION | 2 | LEGACY_DIRTY_CATALOG_VERSION
+            DIRTY_CATALOG_VERSION | 3 | 2 | LEGACY_DIRTY_CATALOG_VERSION
         ) {
             quarantine_corrupt_catalog(path)?;
             return Ok(Self::default());
@@ -120,6 +123,7 @@ impl DirtyCatalog {
                     state,
                     last_attempt_at_ms,
                     identity,
+                    content_crc,
                 )) => (
                     path,
                     kind,
@@ -128,6 +132,7 @@ impl DirtyCatalog {
                         size,
                         modified_at_nanos,
                         identity,
+                        content_crc,
                     },
                     state,
                     last_attempt_at_ms,
@@ -181,6 +186,7 @@ impl DirtyCatalog {
                         entry.state,
                         entry.last_attempt_at.and_then(system_time_millis),
                         entry.observed_version.identity,
+                        entry.observed_version.content_crc,
                     ))
                 })
                 .collect(),
@@ -222,12 +228,20 @@ impl DirtyCatalog {
         let mut changed = self.entries.len() != entries_before;
 
         for (path, kind) in dirty.iter_paths() {
-            let observed_version = observe_file_version(&path)?;
+            let previous = self.entries.get(&path).map(|entry| &entry.observed_version);
+            let (observed_version, stable_stamp) = observe_file_version(&path, previous)?;
             match self.entries.get_mut(&path) {
                 Some(entry)
                     if entry.kind == kind
                         && entry.state == DirtyCatalogState::ReadyOverlay
-                        && entry.observed_version == observed_version => {}
+                        && entry.observed_version == observed_version =>
+                {
+                    // Once a content check confirms a racy stamp has aged out,
+                    // later reconciliations can use just the stable identity.
+                    if stable_stamp {
+                        entry.observed_version.content_crc = None;
+                    }
+                }
                 Some(entry) => {
                     entry.kind = kind;
                     entry.observed_version = observed_version;
@@ -305,7 +319,8 @@ impl DirtyCatalog {
         }
         for (path, entry) in &self.entries {
             if entry.state != DirtyCatalogState::ReadyOverlay
-                || entry.observed_version != observe_file_version(path)?
+                || entry.observed_version
+                    != observe_file_version(path, Some(&entry.observed_version))?.0
             {
                 return Ok(false);
             }
@@ -561,26 +576,59 @@ fn dirty_kind_from_str(value: &str) -> Option<DirtyPathKind> {
     }
 }
 
-fn observe_file_version(path: &str) -> Result<ObservedFileVersion> {
-    match fs::metadata(path) {
-        Ok(metadata) => Ok(ObservedFileVersion {
+fn observe_file_version(
+    path: &str,
+    previous: Option<&ObservedFileVersion>,
+) -> Result<(ObservedFileVersion, bool)> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok((
+                ObservedFileVersion {
+                    exists: false,
+                    size: None,
+                    modified_at_nanos: None,
+                    identity: None,
+                    content_crc: None,
+                },
+                false,
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let identity = super::observations::FileStamp::from_metadata(&metadata);
+    let stable = identity.is_some_and(|stamp| stamp.can_cache_at(SystemTime::now()));
+    let verify_previous =
+        previous.is_some_and(|v| v.identity == identity && v.content_crc.is_some());
+    let content_crc = if metadata.is_file() && (!stable || verify_previous) {
+        let mut file = fs::File::open(path)?;
+        let mut crc = crc32fast::Hasher::new();
+        let mut buffer = [0; 16 * 1024];
+        loop {
+            let len = file.read(&mut buffer)?;
+            if len == 0 {
+                break;
+            }
+            crc.update(&buffer[..len]);
+        }
+        Some(crc.finalize())
+    } else {
+        None
+    };
+    Ok((
+        ObservedFileVersion {
             exists: true,
-            identity: super::observations::FileStamp::from_metadata(&metadata),
+            identity,
             size: Some(metadata.len()),
             modified_at_nanos: metadata
                 .modified()
                 .ok()
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                 .map(|duration| duration.as_nanos().try_into().unwrap_or(u64::MAX)),
-        }),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(ObservedFileVersion {
-            exists: false,
-            identity: None,
-            size: None,
-            modified_at_nanos: None,
-        }),
-        Err(error) => Err(error.into()),
-    }
+            content_crc,
+        },
+        stable,
+    ))
 }
 
 fn system_time_millis(time: SystemTime) -> Option<u64> {
@@ -658,7 +706,6 @@ mod tests {
             .expect("validate changed file"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn restored_mtime_invalidates_ready_overlay_and_legacy_catalog_versions() {
         let temp = tempdir().unwrap();
@@ -677,7 +724,7 @@ mod tests {
         let mut wire: serde_json::Value =
             serde_json::from_slice(&fs::read(&stored).unwrap()).unwrap();
         wire["version"] = 2.into();
-        wire["entries"][0].as_array_mut().unwrap().pop();
+        wire["entries"][0].as_array_mut().unwrap().truncate(7);
         fs::write(&stored, serde_json::to_vec(&wire).unwrap()).unwrap();
         let legacy = DirtyCatalog::load(&stored).unwrap();
         assert_eq!(legacy.entries.len(), 1);
