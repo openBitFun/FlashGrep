@@ -34,15 +34,11 @@ impl SnapshotPathCatalog {
         logical_path: &str,
     ) -> impl Iterator<Item = (&str, &SnapshotPathEntry)> {
         let exact = self.entries.get_key_value(logical_path).into_iter();
-        let prefix = if logical_path.is_empty() {
-            String::new()
-        } else {
-            format!("{logical_path}/")
-        };
-        let descendants = self
-            .entries
-            .range(prefix.clone()..)
-            .take_while(move |(path, _)| path.starts_with(&prefix));
+        let descendants = crate::path_utils::descendant_prefixes(logical_path).flat_map(|prefix| {
+            self.entries
+                .range(prefix.clone()..)
+                .take_while(move |(path, _)| path.starts_with(&prefix))
+        });
         exact
             .chain(descendants)
             .map(|(path, entry)| (path.as_str(), entry))

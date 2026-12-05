@@ -45,6 +45,18 @@ pub(crate) fn logical_path_string(relative: &Path) -> String {
     }
 }
 
+/// IndexEngine callers may supply native document keys. Include the native
+/// separator as well as Git's separator when looking up descendants.
+pub(crate) fn descendant_prefixes(path: &str) -> impl Iterator<Item = String> {
+    let prefix = if path.is_empty() {
+        String::new()
+    } else {
+        format!("{path}/")
+    };
+    let native = (cfg!(windows) && !path.is_empty()).then(|| format!("{path}\\"));
+    std::iter::once(prefix).chain(native)
+}
+
 pub(crate) fn resolve_repo_path(repo_root: &Path, path: &str) -> PathBuf {
     let candidate = Path::new(path);
     if candidate.is_absolute() {

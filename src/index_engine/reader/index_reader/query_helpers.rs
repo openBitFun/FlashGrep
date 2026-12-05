@@ -116,5 +116,5 @@ fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     path == prefix
         || path
             .strip_prefix(prefix)
-            .is_some_and(|suffix| suffix.starts_with(std::path::MAIN_SEPARATOR))
+            .is_some_and(|suffix| suffix.starts_with(std::path::is_separator))
 }

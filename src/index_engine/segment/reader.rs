@@ -806,19 +806,33 @@ fn allowed_doc_ids_for_prefixes(
         if let Some(doc_ids) = path_doc_ids.get(prefix) {
             allowed.extend(doc_ids.iter().copied());
         }
-        for (path, doc_ids) in path_doc_ids.range(prefix.clone()..) {
-            if !path_matches_prefix(path, prefix) {
-                break;
+        for directory in crate::path_utils::descendant_prefixes(prefix) {
+            for (_, doc_ids) in path_doc_ids
+                .range(directory.clone()..)
+                .take_while(|(path, _)| path.starts_with(&directory))
+            {
+                allowed.extend(doc_ids.iter().copied());
             }
-            allowed.extend(doc_ids.iter().copied());
         }
     }
     allowed
 }
 
-fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    path == prefix
-        || path
-            .strip_prefix(prefix)
-            .is_some_and(|suffix| suffix.starts_with(std::path::MAIN_SEPARATOR))
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    #[test]
+    fn directory_filter_includes_descendants_after_prefix_like_siblings() {
+        let paths = BTreeMap::from([
+            ("src-old.rs".into(), vec![1]),
+            ("src/main.rs".into(), vec![2]),
+            ("src/nested/lib.rs".into(), vec![3]),
+            ("src2/lib.rs".into(), vec![4]),
+        ]);
+        assert_eq!(
+            allowed_doc_ids_for_prefixes(&paths, &["src".into()]),
+            BTreeSet::from([2, 3])
+        );
+    }
 }
