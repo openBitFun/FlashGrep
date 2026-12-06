@@ -3,10 +3,11 @@
 ## Status
 
 Formal note for the base-snapshot segment format: upper bounds on build time and on
-the size of the three files a segment stores, plus the properties the bounds lean
-on. Every lemma names the function that implements it and the test that fails if
-the code stops matching the statement. Lemmas 3 to 5 are exact identities and are
-checked against real indexes, not only fixtures.
+the size of the files a segment stores, plus the properties the bounds lean on. Every
+lemma names the function that implements it and the test that fails if the code stops
+matching the statement. Lemmas 3 to 5 are exact identities and are checked against
+real indexes, not only fixtures; theorems 1 and 2 compose them per segment and per
+workspace, and both are compared against measured workspaces in the evidence section.
 
 This note covers the *cost* side. The correctness side (candidates are a superset
 of the real matches, so no hit can be missed) is covered separately by
@@ -23,9 +24,12 @@ fold property tests; this document only assumes the predicates those establish.
 | `n'_d` | `\|fold(d)\|` in characters, `n'_d ≤ 2 · n_d` |
 | `W` | `max_sparse_len − min_sparse_len + 1` after the bigram shift, i.e. `(max−2) − (min−2) + 1` as computed in `build_all_intervals`; `W = 6` for the default `3..8` |
 | `T(d)` | the set of term keys `d` is indexed under |
-| `K` | `\|∪_d T(d)\|`, the number of distinct keys (`term_dict.bin` entries) |
-| `P` | `Σ_d \|T(d)\|`, the total number of posting entries |
-| `S` | `Σ_d` encoded source length, see lemma 5 |
+| `K_j` | distinct keys of segment `j`; `K` alone means the single-segment count |
+| `P` | `Σ_d \|T(d)\|`, the total number of posting entries, summed over segments |
+| `S` | `Σ_d` encoded source length, see lemmas 5 and 7 |
+| `m`, `m_base`, `m_o` | segment count of the workspace, its base snapshot and its overlay; `m = m_base + m_o` |
+| `M` | manifest, marker and per-segment side files (`path_map.bin`, segment metadata) |
+| `ρ` | `S / Σ_d b_d`, the measured source compression ratio (lemma 7) |
 
 All bounds assume `min_sparse_len ≤ max_sparse_len` and are stated for the sparse
 tokenizer. The trigram mode is noted separately because it is where the bounds
@@ -157,13 +161,14 @@ Enforced by `bounds::document_file_bytes_follow_the_record_layout`, which measur
 `enc(d)` by running `write_source_bytes` rather than guessing at the compression
 decision.
 
-## Theorem — total segment size
+## Theorem 1 — total segment size
 
 Summing lemmas 3 to 5, a segment of `N` documents occupies
 
 ```
-T = 272 + 12 · K  +  Σ_t cost(t)  +  16 + 72 · N + S
-  ≤ 288 + 17 · K + 5 · P + 72 · N + S
+T = 272 + 12 · K  +  (16 + Σ_t cost(t))  +  (16 + 72 · N + S)
+  = 304 + 12 · K + Σ_t cost(t) + 72 · N + S
+  ≤ 304 + 17 · K + 5 · P + 72 · N + S
 ```
 
 and by lemma 2, with `W` the constant window factor,
@@ -177,6 +182,18 @@ Both the index and the source copy are linear in corpus bytes, with a constant
 that grows only with the configured token window. Sizing a corpus at a given
 `min_sparse_len..max_sparse_len` therefore needs nothing beyond its document count
 and byte size, which is what the builders' preflight estimates assume.
+
+**When the five-byte term collapses.** A document id delta is bounded by the
+segment's own document count, so in a segment with `N ≤ 128` every delta is at
+most 127 and `varint_len` is one byte for every posting entry. Theorem 1 then
+sharpens to
+
+```
+T = 304 + 17 · K + P + 72 · N + S        (N ≤ 128, exactly)
+```
+
+which is not an estimate: every corpus measured below lands on this value byte
+for byte. The general five-byte form is what a 16 384-document segment needs.
 
 ## Lemma 6 — query cost
 
@@ -194,6 +211,104 @@ Not enforced by a test: wall-clock assertions on shared machines produce more
 false failures than real signal. The covering-selection invariants that make the
 enumeration sufficient are covered by `tokenizer::sparse::locality_properties`
 instead.
+
+## Lemma 7 — the source term `S` is bounded on both sides, and only structurally from below
+
+**Statement.** With `b_d` the byte length of document `d`,
+
+```
+5 · N  ≤  S  ≤  9 · N + Σ_d b_d
+```
+
+**Proof.** Every document writes one encoding tag byte and one `u32` length before
+its payload, in both branches, so five bytes per document are unavoidable. The
+upper branch is lemma 5's `enc(d) ≤ 9 + b_d`: the compressed form adds a second
+`u32` for the compressed length, and `maybe_compress_source_bytes` returns the raw
+form unless compression saves at least sixteen bytes, so no document can grow
+beyond nine bytes of framing.
+
+There is no stronger lower bound to be had. Any lower bound `S ≥ c · Σ_d b_d` with
+`c > 0` is false, because a document whose content repeats compresses to a fraction
+of its byte length; the only floor that survives is the per-document framing.
+
+Measured ratio `ρ = S / Σ_d b_d`: `0.27` on 14.7 MB of Rust sources, `0.27` on a
+2.05 MB subset, and `0.081` on a 2.28 MB corpus of repeated text. Even the weakest of
+these sits two orders of magnitude above the `5 · N` floor, which is why `S`
+contributes little to the total and why the theorem's `S` term can be taken as
+measured rather than bounded.
+
+Enforced by `bounds::overlay_segments_follow_the_same_identities`, which asserts the
+`5 · N` floor on a real published overlay segment.
+
+## Lemma 8 — the overlay is the same format, with a bounded segment count
+
+**Statement.** The overlay stores its documents in segments of the same three
+files, so lemmas 3 to 5 and theorem 1 apply to every overlay segment unchanged. Its
+segment count is bounded by `MergePolicyConfig::max_segments = 12`: the merge policy
+returns no merge while `segment_count <= max_segments` and otherwise merges toward
+that count.
+
+Implementation: `WorkspaceOverlayIndex::open` builds an `IndexEngine` with the
+overlay root and a `64 MiB` merged-segment cap
+([`src/index_engine/workspace/overlay.rs:239`](../src/index_engine/workspace/overlay.rs#L239));
+the trigger is `merge::policy` ([`src/index_engine/merge/policy.rs:71`](../src/index_engine/merge/policy.rs#L71)).
+
+Two consequences worth stating. The overlay holds live *deltas*, so its `N_o` is the
+dirty set, not the corpus: an overlay segment is small and its per-document cost is
+the same 72 bytes plus sources. And because deletions are represented by separate
+delete segments rather than by rewriting postings, an edit costs one new document
+copy plus delete markers, which is a constant factor of the document size.
+
+Enforced by `bounds::overlay_segments_follow_the_same_identities`, which publishes
+24 documents through the real overlay path and then checks lemmas 3, 4, 5 and
+theorem 1 against the files it wrote.
+
+## Theorem 2 — workspace total
+
+A workspace is a base snapshot plus an overlay, and a base snapshot spreads its
+documents over `BASE_SNAPSHOT_SHARD_COUNT = 16` shards
+([`src/index_engine/workspace/base_snapshot.rs:130`](../src/index_engine/workspace/base_snapshot.rs#L130)),
+each shard a segment. Writing `m = m_base + m_o ≤ 16 + 12 = 28` for the segment
+count and summing theorem 1 over the shards,
+
+```
+T_ws = Σ_j (304 + 12·K_j + Σ_t cost_j(t) + 72·N_j + S_j)  +  M
+     ≤ 304 · m + 17 · Σ_j K_j + 5 · P + 72 · N + S + M
+```
+
+where `P = Σ_j P_j` and `M` is the manifest, the marker and the per-segment side
+files (`path_map.bin` and the segment metadata), which are `O(Σ|path| + m)`.
+
+The important term is `Σ_j K_j`. Sharding rebuilds the term dictionary *per shard*,
+so a term present in every shard is paid for sixteen times: `Σ_j K_j ≤ 16 · K_global`
+in the worst case, and the measured workspace below indeed carries 334 836 keys for
+182 documents. The sum is nevertheless contained by the posting volume, because a
+key that exists in a shard has at least one posting there:
+
+```
+Σ_j K_j ≤ Σ_j P_j = P
+```
+
+so `17 · Σ_j K_j ≤ 17 · P` and the workspace total collapses to
+
+```
+T_ws ≤ 304 · 28 + 22 · P + 72 · N + S + M = O(P + N + S + M) = O(N · n̄ · W + S + M)
+```
+
+Sharding multiplies the term dictionary by up to sixteen, but that factor is
+absorbed into a constant on the posting volume, so it does not change the
+asymptotics. What it does change is the *coefficient*: at the measured ratio of
+`Σ_j K_j / P ≈ 0.56` for the 2.05 MB corpus, the term dictionary is the largest of
+the three files, larger than the postings themselves.
+
+**Dense corollary.** When every shard holds at most 128 documents, theorem 1's
+sharpened form applies per shard and the workspace bound becomes exact:
+
+```
+T_ws = 304 · m + 17 · Σ_j K_j + P + 72 · N + S + M
+```
+
+on every corpus measured below.
 
 ## Assumption — key collisions
 
@@ -213,6 +328,8 @@ verification work; it is not needed for soundness and is not part of this note.
 
 ## Evidence
 
+### Single segments
+
 The three identities hold exactly on real indexes, which is the check that the
 lemmas describe the shipped format rather than a plausible one. Measured with the
 default `3..8` window and `5..16`, `K` recovered from the file size:
@@ -228,12 +345,53 @@ The same builds produced the fold and fallback measurements quoted in
 [`src/tokenizer/mod.rs`](../src/tokenizer/mod.rs) and in the pull request that
 introduced `tokenizer::fold`.
 
+### Workspaces
+
+Four base snapshots and one published overlay, every one spread over the shard
+count the format uses. `bound` is theorem 2 with the five-byte posting term,
+`sharp` is the dense corollary, and `Σ_j K_j` is the summed per-shard key count
+that sharding inflates:
+
+| corpus | `min..max` | `m` | `N` | `Σ_j K_j` | `P` | `S` | measured | `bound` | slack | `sharp` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Rust sources, 2.05 MB | 3..8 | 16 | 182 | 334,836 | 599,519 | 559,449 | 6,894,412 | 9,292,488 | 1.35× | exact |
+| Rust sources, 14.7 MB | 3..8 | 16 | 1300 | 834,589 | 4,184,839 | 3,950,890 | 22,534,963 | 39,274,319 | 1.74× | exact |
+| Rust sources, 14.7 MB | 5..16 | 16 | 1300 | 985,121 | 2,479,283 | 3,950,890 | 23,388,451 | 33,305,583 | 1.42× | exact |
+| repeated text, 2.28 MB | 3..8 | 16 | 120 | 58,896 | 441,720 | 184,680 | 1,660,214 | 3,427,094 | 2.06× | exact |
+| overlay, 24 documents | 3..8 | 1 | 24 | 4,427 | 16,887 | 56,824 | 151,588 | 219,136 | 1.45× | exact |
+
+"Exact" means the segment region equals `304·m + 17·Σ_j K_j + P + 72·N + S`
+byte for byte, with only the manifest and the per-segment side files left over;
+every one of these corpora keeps fewer than 128 documents per shard, so no delta
+varint exceeds one byte.
+
+Reading the table:
+
+- The gap to the general bound is entirely the five-byte posting assumption. All
+  four corpora encode at `1.00` byte per posting entry, so the general bound is
+  1.35× to 2.06× above the actual bytes while the dense corollary is exact. The
+  general bound is not loose by accident: it is what a 16 384-document segment
+  would need.
+- Sharding dominates the small corpora. The 2.05 MB workspace carries 334 836 keys
+  for 182 documents — 22 KB of term dictionary per document, because sixteen
+  shards each rebuild the vocabulary of the same sources. `12 · Σ_j K_j` is
+  4.02 MB of a 6.89 MB index, larger than the postings.
+- `S` is not where the bytes go: 0.27 of the corpus in the worst case here, and
+  `5 · N = 910` bytes as the only provable floor, three orders of magnitude below
+  the measured 559 449.
+- The overlay is small by construction: one segment for 24 documents, and the
+  merge policy caps the count at 12.
+
 ## What this note does not prove
 
 - No wall-clock bound is claimed or tested, only operation counts and procedures.
-- The bounds are stated for one segment. A workspace has several segments plus an
-  overlay; the per-segment bound is what the format guarantees, and the workspace
-  total is the sum over segments.
+- The workspace segment count `m ≤ 28` is a steady-state bound. Merges run
+  asynchronously, so a burst of ingests can exceed it until the merge lands.
+- `S` has no lower bound beyond the per-document framing: a compressible corpus
+  can make `S` arbitrarily small relative to its byte length.
+- The workspace asymptotics treat `BASE_SNAPSHOT_SHARD_COUNT = 16` and the merge
+  policy's `max_segments` as constants. Raising either raises the coefficient,
+  not the growth class, but it does raise it linearly.
 - The predicate that selects intervals is a *correctness* property (locality), not
   a cost property, and is proven by the tokenizer property tests, not here.
 - Nothing here bounds `S` from below, so the theorem says nothing about

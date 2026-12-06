@@ -7,22 +7,25 @@
 //! source is measured by running `write_source_bytes`, and a posting list by
 //! running `encoded_posting_len`.
 
-use std::{fs, sync::Arc};
+use std::{collections::HashMap, collections::HashSet, fs, path::Path, sync::Arc};
 
 use proptest::prelude::*;
 use tempfile::TempDir;
 
 use crate::{
+    config::{BuildConfig, CorpusMode},
     index_engine::{
-        config::PostingTokenizerConfig,
+        config::{EngineConfig, PostingTokenizerConfig},
         segment::{
             build_posting_lists, collect_document_posting_terms, encoded_posting_len,
             write_postings_file, write_segment_documents, write_source_bytes, write_term_dict_file,
             DOCS_FILE,
         },
-        writer::IndexDocument,
-        DocKey, RepoId,
+        workspace::{WorkspaceOverlayIndex, WorkspaceOverlaySnapshotState},
+        writer::{IndexDocument, IndexEngine},
+        DocKey, RepoId, ShardId,
     },
+    search_engine::SearchDocument,
     tokenizer::fold,
     TokenizerMode,
 };
@@ -245,4 +248,238 @@ fn trigram_document_terms_are_one_per_window() {
             payload
         );
     }
+}
+
+/// Lemma 8: the overlay is the same segment format, so a workspace total is the
+/// sum of its segments plus the manifest. A base snapshot spreads documents over
+/// `BASE_SNAPSHOT_SHARD_COUNT` shards and every shard pays its own twelve-byte
+/// term dictionary entry per key, which is why the workspace total cannot reuse
+/// the single-segment bound with the global key count.
+#[test]
+fn overlay_segments_follow_the_same_identities() {
+    let temp = TempDir::new().expect("temp dir");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).expect("create repo");
+    let config = overlay_build_config(&repo, temp.path());
+    let overlay = WorkspaceOverlayIndex::new(
+        IndexEngine::open(EngineConfig {
+            shard_id: ShardId("overlay-bounds".into()),
+            index_root: WorkspaceOverlayIndex::index_root(&config),
+            tokenizer: PostingTokenizerConfig::from(&config),
+            ..EngineConfig::default()
+        })
+        .expect("open overlay engine"),
+    );
+
+    let repo_id = RepoId("repo".into());
+    let mut documents = HashMap::new();
+    for index in 0..24 {
+        let path = repo.join(format!("src/module{index}.rs"));
+        documents.insert(
+            path.to_string_lossy().into_owned(),
+            SearchDocument::from_loaded_bytes(
+                path.to_string_lossy().into_owned(),
+                payload_len(index),
+                1,
+                Arc::<[u8]>::from(overlay_payload(index).into_bytes()),
+            ),
+        );
+    }
+    let snapshot =
+        WorkspaceOverlaySnapshotState::from_paths(&repo_id, &repo, &documents, &HashSet::new())
+            .expect("build overlay snapshot");
+    overlay
+        .rebuild_snapshot(&snapshot)
+        .expect("publish overlay");
+
+    let root = WorkspaceOverlayIndex::index_root(&config);
+    let mut segments = 0u64;
+    let mut term_dict_bytes = 0u64;
+    let mut keys = 0u64;
+    let mut postings_bytes = 0u64;
+    let mut postings_entries = 0u64;
+    let mut docs_bytes = 0u64;
+    let mut documents_count = 0u64;
+    let mut encoded_sources = 0u64;
+
+    for dir in segment_dirs(&root) {
+        segments += 1;
+        let segment = read_segment_layout(&dir);
+        assert_eq!(
+            segment.term_dict_bytes,
+            TERM_DICT_HEADER_LEN + TERM_DICT_ENTRY_LEN * segment.keys,
+            "overlay term dictionary must keep the segment layout"
+        );
+        term_dict_bytes += segment.term_dict_bytes;
+        keys += segment.keys;
+        postings_bytes += segment.postings_bytes;
+        postings_entries += segment.postings_entries;
+        docs_bytes += segment.docs_bytes;
+        documents_count += segment.documents;
+        encoded_sources += segment.encoded_sources;
+    }
+
+    assert!(segments > 0, "the overlay should have published a segment");
+    assert_eq!(documents_count, 24, "every overlay document is stored");
+
+    // Lemma 5 holds on the overlay too, and it is where the source floor lives:
+    // every document costs at least a tag and a length.
+    assert_eq!(
+        docs_bytes,
+        DOCS_HEADER_LEN * segments + DOC_RECORD_LEN * documents_count + encoded_sources
+    );
+    assert!(
+        encoded_sources >= 5 * documents_count,
+        "each encoded source carries at least a tag and a length"
+    );
+
+    // Lemma 4 bounds the posting payload between one and five bytes per entry.
+    let payload = postings_bytes - POSTINGS_HEADER_LEN * segments - 5 * keys;
+    assert!(
+        postings_entries <= payload && payload <= 5 * postings_entries,
+        "{postings_entries} postings encoded into {payload} bytes"
+    );
+
+    // Theorem 2: the measured workspace equals the sum of its segments, the
+    // general bound covers it, and with fewer than 128 documents per segment the
+    // dense corollary should hit it exactly.
+    let overhead = bytes_outside_segments(&root);
+    let measured = term_dict_bytes + postings_bytes + docs_bytes + overhead;
+    let bound = segments * (TERM_DICT_HEADER_LEN + POSTINGS_HEADER_LEN + DOCS_HEADER_LEN)
+        + 17 * keys
+        + 5 * postings_entries
+        + DOC_RECORD_LEN * documents_count
+        + encoded_sources
+        + overhead;
+    assert!(
+        measured <= bound,
+        "overlay measures {measured} bytes against a bound of {bound}"
+    );
+    let sharp = segments * (TERM_DICT_HEADER_LEN + POSTINGS_HEADER_LEN + DOCS_HEADER_LEN)
+        + 17 * keys
+        + postings_entries
+        + DOC_RECORD_LEN * documents_count
+        + encoded_sources
+        + overhead;
+    assert_eq!(
+        measured, sharp,
+        "a segment this small should encode every delta in one byte"
+    );
+    eprintln!(
+        "overlay: segments={segments} keys={keys} postings={postings_entries} docs={documents_count} \
+sources={encoded_sources} measured={measured} bound={bound}"
+    );
+}
+
+fn overlay_build_config(repo: &Path, storage: &Path) -> BuildConfig {
+    BuildConfig {
+        repo_path: repo.to_path_buf(),
+        storage_root: storage.to_path_buf(),
+        tokenizer: TokenizerMode::SparseNgram,
+        corpus_mode: CorpusMode::NoIgnore,
+        include_hidden: true,
+        max_file_size: 1 << 20,
+        min_sparse_len: 3,
+        max_sparse_len: 8,
+        ..BuildConfig::default()
+    }
+}
+
+fn overlay_payload(index: u64) -> String {
+    let mut payload = String::new();
+    for line in 0..64 {
+        payload.push_str(&format!(
+            "fn handler_{index}_{line}() -> u64 {{ {index} + {line} }}\n"
+        ));
+    }
+    payload
+}
+
+fn payload_len(index: u64) -> u64 {
+    overlay_payload(index).len() as u64
+}
+
+fn segment_dirs(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut dirs = fs::read_dir(root.join("segments"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.metadata().is_ok_and(|meta| meta.is_dir()))
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    dirs.sort();
+    dirs
+}
+
+struct SegmentLayout {
+    term_dict_bytes: u64,
+    keys: u64,
+    postings_bytes: u64,
+    postings_entries: u64,
+    docs_bytes: u64,
+    documents: u64,
+    encoded_sources: u64,
+}
+
+fn read_segment_layout(dir: &Path) -> SegmentLayout {
+    let term_dict = fs::read(dir.join("term_dict.bin")).expect("read term dict");
+    let postings = fs::read(dir.join("postings.bin")).expect("read postings");
+    let docs = fs::read(dir.join(DOCS_FILE)).expect("read documents");
+
+    let term_dict_bytes = term_dict.len() as u64;
+    let keys = term_dict_bytes.saturating_sub(TERM_DICT_HEADER_LEN) / TERM_DICT_ENTRY_LEN;
+
+    let mut postings_entries = 0u64;
+    for index in 0..keys {
+        let entry = TERM_DICT_HEADER_LEN as usize + index as usize * TERM_DICT_ENTRY_LEN as usize;
+        let offset =
+            u32::from_le_bytes(term_dict[entry + 8..entry + 12].try_into().expect("offset"))
+                as usize;
+        postings_entries += u64::from(u32::from_le_bytes(
+            postings[offset..offset + 4]
+                .try_into()
+                .expect("posting count"),
+        ));
+    }
+
+    let documents = u64::from(u32::from_le_bytes(
+        docs[12..16].try_into().expect("document count"),
+    ));
+    let docs_bytes = docs.len() as u64;
+    let encoded_sources = docs_bytes - DOCS_HEADER_LEN - DOC_RECORD_LEN * documents;
+
+    SegmentLayout {
+        term_dict_bytes,
+        keys,
+        postings_bytes: postings.len() as u64,
+        postings_entries,
+        docs_bytes,
+        documents,
+        encoded_sources,
+    }
+}
+
+fn bytes_outside_segments(root: &Path) -> u64 {
+    fn walk(dir: &Path, segments_root: &Path, total: &mut u64) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == segments_root {
+                continue;
+            }
+            match entry.metadata() {
+                Ok(meta) if meta.is_dir() => walk(&path, segments_root, total),
+                Ok(meta) => *total += meta.len(),
+                Err(_) => {}
+            }
+        }
+    }
+
+    let mut total = 0;
+    walk(root, &root.join("segments"), &mut total);
+    total
 }
