@@ -328,22 +328,84 @@ verification work; it is not needed for soundness and is not part of this note.
 
 ## Evidence
 
-### Single segments
+### Published workspaces
 
 The three identities hold exactly on real indexes, which is the check that the
-lemmas describe the shipped format rather than a plausible one. Measured with the
-default `3..8` window and `5..16`, `K` recovered from the file size:
+lemmas describe the shipped format rather than a plausible one. These were the
+totals a 16-shard workspace produced, summed over its segments, so `K` here is
+`Σ_j K_j` rather than a global vocabulary:
 
-| corpus | `min..max` | `N` | `K` | `272 + 12·K` | measured `term_dict.bin` |
+| corpus | `min..max` | `Σ_j N_j` | summed `term_dict.bin` | summed `postings.bin` | summed `docs.bin` |
 | --- | --- | --- | --- | --- | --- |
-| clang/lib, 59 MB | 3..8 | 1696 | 3,431,670 | 41,180,312 | 41,180,312 |
-| clang/lib, 59 MB | 5..16 | 1696 | 5,293,551 | 63,522,884 | 63,522,884 |
-| Greek, 6.2 MB | 3..8 | 400 | 17,108 | 205,568 | 205,568 |
-| Greek, 6.2 MB | 5..16 | 400 | 31,847 | 382,436 | 382,436 |
+| clang/lib, 59 MB | 3..8 | 1696 | 41,180,312 | 28,061,933 | 13,804,458 |
+| clang/lib, 59 MB | 5..16 | 1696 | 63,522,884 | 34,953,146 | 13,804,458 |
+| Greek, 6.2 MB | 3..8 | 400 | 205,568 | 469,135 | 774,302 |
+| Greek, 6.2 MB | 5..16 | 400 | 382,436 | 576,075 | 774,302 |
+
+`min..max`, so `K` here is `Σ_j K_j` and `N` is `Σ_j N_j`, both summed over the
+segments of one workspace.
 
 The same builds produced the fold and fallback measurements quoted in
 [`src/tokenizer/mod.rs`](../src/tokenizer/mod.rs) and in the pull request that
-introduced `tokenizer::fold`.
+introduced `tokenizer::fold`. The per-segment identity behind these sums is what
+`bounds::term_dict_bytes_follow_the_key_count` and the workspace table below
+check directly.
+
+## What the shard count costs
+
+Sharding is the one place where the workspace total departs from a global
+dictionary, so it is worth pricing. The policy is
+`base_snapshot_shard_id(path) = crc32(path) % 16`
+([`src/index_engine/workspace/base_snapshot/reuse.rs:215`](../src/index_engine/workspace/base_snapshot/reuse.rs#L215)),
+a fixed constant. Only the term dictionary is duplicated: every document lives in
+exactly one shard, so `P` and `N` are identical for any shard count, and the
+postings file is unchanged.
+
+Modelling `Σ_j K_j` with the real policy reproduces the measured shard key count
+exactly on both corpora below, so the curve is the policy rather than a guess:
+[`examples/shard_cost_model.rs`](../examples/shard_cost_model.rs) builds the
+snapshot, recovers `Σ_j K_j` from the per-shard file sizes, then replays
+`crc32(logical_path) % S` over per-document key sets.
+
+| `S` | Σ_j K_j, 2.33 MB / 213 docs | index MB | Σ_j K_j, 13.97 MB / 1288 docs | index MB | rebuild share |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 189,502 | 5.90 | 85,369 | 12.76 | 100% |
+| 2 | 245,009 | 6.53 | 166,016 | 13.68 | 50% |
+| 4 | 312,786 | 7.31 | 314,104 | 15.37 | 25% |
+| 8 | 390,425 | 8.20 | 526,913 | 17.81 | 12.5% |
+| **16** | **474,185** | **9.16** | **830,811** | **21.29** | **6.2%** |
+| 32 | 562,125 | 10.17 | 1,202,866 | 25.55 | 3.1% |
+
+Inflation at `S = 16` is 2.50× on the small corpus and 9.73× on the large one;
+against the corpus bytes, the index grows from 0.91× to 1.52× at 13.97 MB and
+from 2.53× to 3.93× at 2.33 MB, where 213 files hold 189K distinct keys against
+85K for the eight-copy corpus: a corpus with no repeats has far more vocabulary
+per byte. Two things push the duplication factor toward `S`:
+
+- more documents per shard means each shard's vocabulary approaches the global
+  one, so `Σ_j K_j → S · K_global`; the eight-copy corpus already sits at 61% of
+  that limit, while the corpus of 213 distinct files reaches 16%, because a
+  shard only covers the vocabulary of the documents that land on it;
+- `K_global` grows sublinearly in corpus bytes, so the ratio worsens as a corpus
+  grows even before that saturation.
+
+Against that, the shard count buys two things, and only these: build parallelism
+across shards, and incremental reuse granularity — a base snapshot rebuild after
+one changed file re-tokenizes and rewrites one shard, which is the `rebuild share`
+column.
+
+The measured curve says the fixed `S = 16` is over-provisioned for the corpora
+that fit in a desktop index. Sizing `S` from the corpus instead — one shard per
+one or two megabytes, capped at 16 — would keep the reuse granularity where it
+matters and stop paying `12 · (Σ_j K_j − K_global)` bytes for shards whose
+vocabularies are near-identical. Alternatively the duplication can be removed
+without giving up the shard count by sharing the key table: one global dictionary
+at `12 · K_global` plus a `4`-byte offset column per shard costs
+`12 · K_global + 4 · Σ_j K_j` instead of `12 · Σ_j K_j`, which on the 13.97 MB
+workspace is 4.15 MB against 9.51 MB, a 56% saving at the same shard count.
+
+Neither is implemented; the format stores a full dictionary per segment, and
+the numbers above are what that costs.
 
 ### Workspaces
 
