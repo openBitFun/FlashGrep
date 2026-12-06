@@ -16,7 +16,7 @@ use crate::{
         segment::{advise_mmap_random, encoded_posting_len},
         writer::IndexDocument,
     },
-    tokenizer::{create, TokenizerOptions},
+    tokenizer::{create, fold, TokenizerOptions},
     AppError, Result,
 };
 
@@ -86,22 +86,62 @@ pub(crate) fn collect_document_posting_terms_from_text(
     text: &str,
     tokenizer: &PostingTokenizerConfig,
 ) -> Vec<u64> {
-    match tokenizer.mode {
-        TokenizerMode::Trigram => collect_posting_grams(text.as_bytes()),
-        TokenizerMode::SparseNgram => collect_sparse_posting_terms_from_text(text, tokenizer, true),
-    }
+    collect_posting_terms(text, tokenizer, true)
 }
 
 pub(crate) fn collect_query_posting_terms(
     literal: &str,
     tokenizer: &PostingTokenizerConfig,
 ) -> Vec<u64> {
+    collect_posting_terms(literal, tokenizer, false)
+}
+
+/// Documents and query literals are folded by the same function before
+/// tokenization, which is what keeps the folded literal visible in the folded
+/// document. Both sides must call [`fold`] here and nothing else.
+fn collect_posting_terms(
+    text: &str,
+    tokenizer: &PostingTokenizerConfig,
+    document_mode: bool,
+) -> Vec<u64> {
+    let folded = fold(text);
     match tokenizer.mode {
-        TokenizerMode::Trigram => extract_trigram_terms_from_text(&fold_tokenizer_text(literal)),
-        TokenizerMode::SparseNgram => {
-            collect_sparse_query_terms(&fold_tokenizer_text(literal), tokenizer)
-        }
+        TokenizerMode::Trigram => extract_trigram_terms(&folded),
+        TokenizerMode::SparseNgram => sparse_token_hashes(&folded, tokenizer, document_mode),
     }
+}
+
+fn sparse_token_hashes(
+    folded: &str,
+    tokenizer: &PostingTokenizerConfig,
+    document_mode: bool,
+) -> Vec<u64> {
+    let tokenizer = create(
+        tokenizer.mode,
+        TokenizerOptions {
+            min_sparse_len: tokenizer.min_sparse_len,
+            max_sparse_len: tokenizer.max_sparse_len,
+        },
+    );
+    let mut hashes = Vec::new();
+    if document_mode {
+        tokenizer.collect_document_token_hashes(folded, &mut hashes);
+    } else {
+        tokenizer.collect_query_token_hashes(folded, &mut hashes);
+    }
+    hashes
+}
+
+fn extract_trigram_terms(folded: &str) -> Vec<u64> {
+    let bytes = folded.as_bytes();
+    if bytes.len() < POSTING_GRAM_LEN {
+        return Vec::new();
+    }
+
+    bytes
+        .windows(POSTING_GRAM_LEN)
+        .map(hash_trigram_window)
+        .collect()
 }
 
 pub(crate) fn write_term_dict_file<V: AsRef<[u32]>>(
@@ -268,60 +308,6 @@ impl TermDictionary {
             postings_offset: u32::from_le_bytes(postings_offset),
         }
     }
-}
-
-pub(crate) fn collect_posting_grams(bytes: &[u8]) -> Vec<u64> {
-    extract_trigram_terms_from_bytes(bytes)
-}
-
-fn collect_sparse_posting_terms_from_text(
-    text: &str,
-    tokenizer: &PostingTokenizerConfig,
-    document_mode: bool,
-) -> Vec<u64> {
-    let folded = fold_tokenizer_text(text);
-    let tokenizer = create(
-        tokenizer.mode,
-        TokenizerOptions {
-            min_sparse_len: tokenizer.min_sparse_len,
-            max_sparse_len: tokenizer.max_sparse_len,
-        },
-    );
-    let mut hashes = Vec::new();
-    if document_mode {
-        tokenizer.collect_document_token_hashes(&folded, &mut hashes);
-    } else {
-        tokenizer.collect_query_token_hashes(&folded, &mut hashes);
-    }
-    hashes
-}
-
-fn collect_sparse_query_terms(literal: &str, tokenizer: &PostingTokenizerConfig) -> Vec<u64> {
-    collect_sparse_posting_terms_from_text(literal, tokenizer, false)
-}
-
-fn fold_tokenizer_text(text: &str) -> String {
-    if text.is_ascii() {
-        text.to_ascii_lowercase()
-    } else {
-        text.to_lowercase()
-    }
-}
-
-fn extract_trigram_terms_from_text(text: &str) -> Vec<u64> {
-    extract_trigram_terms_from_bytes(text.as_bytes())
-}
-
-fn extract_trigram_terms_from_bytes(bytes: &[u8]) -> Vec<u64> {
-    let folded = bytes.iter().map(u8::to_ascii_lowercase).collect::<Vec<_>>();
-    if folded.len() < POSTING_GRAM_LEN {
-        return Vec::new();
-    }
-
-    folded
-        .windows(POSTING_GRAM_LEN)
-        .map(hash_trigram_window)
-        .collect()
 }
 
 fn write_u32(buffer: &mut Vec<u8>, value: u32) -> Result<()> {

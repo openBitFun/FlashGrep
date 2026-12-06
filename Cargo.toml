@@ -63,3 +63,6 @@ unimplemented = "warn"
 unnested_or_patterns = "warn"
 unnecessary_wraps = "warn"
 unwrap_used = "warn"
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
