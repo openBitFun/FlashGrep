@@ -421,6 +421,11 @@ host-specific evidence only: 10 was fastest on this machine, while 8 and 16 were
 selected as a default because changing assignment based on local worker count would penalize other
 machines and destabilize reuse.
 
+> Superseded on the storage side: the count is now derived from corpus size (one to two megabytes
+> per shard, power of two, capped at 16) rather than fixed, which keeps it host-independent and
+> identical on every machine. See "What the shard count costs" in
+> [`docs/index_complexity_bounds.md`](index_complexity_bounds.md).
+
 ### Phase 5 Result (2026-07-25, accepted slices)
 
 Base construction now uses the Git tree input path whenever a HEAD exists, including a clean

@@ -252,7 +252,7 @@ fn trigram_document_terms_are_one_per_window() {
 
 /// Lemma 8: the overlay is the same segment format, so a workspace total is the
 /// sum of its segments plus the manifest. A base snapshot spreads documents over
-/// `BASE_SNAPSHOT_SHARD_COUNT` shards and every shard pays its own twelve-byte
+/// a shard count derived from the corpus and every shard pays its own twelve-byte
 /// term dictionary entry per key, which is why the workspace total cannot reuse
 /// the single-segment bound with the global key count.
 #[test]

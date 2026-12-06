@@ -63,7 +63,7 @@ use self::{
         write_metadata_file_for_root, WorkspaceBaseSnapshotMetadataFile,
     },
     reuse::{
-        base_snapshot_config_fingerprint, base_snapshot_segment_id,
+        base_snapshot_config_fingerprint, base_snapshot_segment_id, base_snapshot_shard_count,
         maybe_link_reusable_base_snapshot_shard, partition_base_snapshot_shards,
         resolve_base_snapshot_build, reusable_base_snapshot_shards, reusable_snapshot_metadata,
         ReusableBaseSnapshotShards,
@@ -72,7 +72,7 @@ use self::{
 };
 
 #[cfg(test)]
-use self::reuse::base_snapshot_shard_id;
+use self::reuse::{base_snapshot_shard_id, set_shard_count_override};
 #[cfg(test)]
 use self::writer::{
     estimated_term_entry_bytes, merge_sorted_posting_runs, write_sorted_posting_runs,
@@ -127,7 +127,8 @@ const BASE_SNAPSHOT_PROGRESS_REPORT_DOCS: usize = 64;
 const BASE_SNAPSHOT_POSTING_BUCKET_COUNT: usize = 64;
 const BASE_SNAPSHOT_POSTING_BUCKET_BUFFER_BYTES: usize = 64 * 1024;
 const BASE_SNAPSHOT_IN_MEMORY_POSTING_THRESHOLD_BYTES: usize = 128 * 1024 * 1024;
-const BASE_SNAPSHOT_SHARD_COUNT: usize = 16;
+const BASE_SNAPSHOT_MAX_SHARD_COUNT: u32 = 16;
+const BASE_SNAPSHOT_TARGET_SHARD_BYTES: u64 = 2 * 1024 * 1024;
 const BASE_SNAPSHOT_SPILLED_BUCKET_SORT_MAX_RECORDS_PER_RUN: usize = 2 * 1024 * 1024;
 const BASE_SNAPSHOT_LOW_MEMORY_PREPARE_CHUNK_DOCS: usize = 128;
 const BASE_SNAPSHOT_LOW_MEMORY_IN_MEMORY_POSTING_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
@@ -142,7 +143,7 @@ const ENV_BASE_SNAPSHOT_IN_MEMORY_POSTING_THRESHOLD_BYTES: &str =
     "FLASHGREP_BASE_SNAPSHOT_IN_MEMORY_POSTING_THRESHOLD_BYTES";
 const ENV_BASE_SNAPSHOT_SPILLED_BUCKET_SORT_MAX_RECORDS_PER_RUN: &str =
     "FLASHGREP_BASE_SNAPSHOT_SPILLED_BUCKET_SORT_MAX_RECORDS_PER_RUN";
-const SEGMENT_SCHEMA_FINGERPRINT: &str = "segment-publish-v4";
+const SEGMENT_SCHEMA_FINGERPRINT: &str = "segment-publish-v5";
 const DOCS_MAGIC: &[u8; 8] = b"CGDOCS01";
 const DOCS_VERSION: u32 = 4;
 const PATH_MAP_MAGIC: &[u8; 8] = b"CGPATH01";

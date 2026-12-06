@@ -14,7 +14,8 @@ pub(super) fn build_sharded_base_snapshot(
 ) -> Result<(usize, Vec<WorkspaceBaseSnapshotShardMetadata>)> {
     fs::create_dir_all(index_root)?;
     let _ = FileDeleteStore::open(index_root)?;
-    let shard_builds = partition_base_snapshot_shards(files);
+    let shard_count = base_snapshot_shard_count(files.iter().map(|file| file.size).sum());
+    let shard_builds = partition_base_snapshot_shards(files, shard_count);
     let shard_total = shard_builds.len();
     let total_files = shard_builds
         .iter()

@@ -99,11 +99,12 @@ pub(super) struct SegmentRefWithDocCount {
 
 pub(super) fn partition_base_snapshot_shards(
     files: Vec<BaseSnapshotInputFile>,
+    shard_count: u32,
 ) -> Vec<BaseSnapshotShardBuild> {
     let mut shards = BTreeMap::<u32, Vec<BaseSnapshotInputFile>>::new();
     for file in files {
         shards
-            .entry(base_snapshot_shard_id(&file.logical_path))
+            .entry(base_snapshot_shard_id(&file.logical_path, shard_count))
             .or_default()
             .push(file);
     }
@@ -212,10 +213,51 @@ pub(super) fn reusable_snapshot_metadata(
     Ok(Some(metadata))
 }
 
-pub(super) fn base_snapshot_shard_id(logical_path: &str) -> u32 {
+/// How many shards a corpus of `total_bytes` is spread over.
+///
+/// Every shard rebuilds its own term dictionary and frames its own posting
+/// lists, so the count multiplies both the key table and the five bytes per key
+/// that lemma 4 charges for framing; the document table is the only file it
+/// leaves alone (`docs/index_complexity_bounds.md`, "What the shard count
+/// costs"). Sizing it from the corpus keeps a shard at one to two megabytes of
+/// source, where its slice of the vocabulary is a fraction of the global one
+/// instead of a copy of it.
+///
+/// The count is rounded up to a power of two so that it stays put while a corpus
+/// grows: it only moves when the corpus doubles, and each move costs one rebuild
+/// because shard identity changes.
+pub(super) fn base_snapshot_shard_count(total_bytes: u64) -> u32 {
+    #[cfg(test)]
+    if let Some(shard_count) = shard_count_override() {
+        return shard_count;
+    }
+    total_bytes
+        .div_ceil(BASE_SNAPSHOT_TARGET_SHARD_BYTES)
+        .clamp(1, u64::from(BASE_SNAPSHOT_MAX_SHARD_COUNT))
+        .next_power_of_two() as u32
+}
+
+/// Test seam: the policy needs megabytes of source to ask for a second shard,
+/// and the tests that exercise reuse across shards build kilobytes instead.
+#[cfg(test)]
+fn shard_count_override() -> Option<u32> {
+    SHARD_COUNT_OVERRIDE.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SHARD_COUNT_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_shard_count_override(shard_count: u32) {
+    SHARD_COUNT_OVERRIDE.with(|slot| slot.set(Some(shard_count)));
+}
+
+pub(super) fn base_snapshot_shard_id(logical_path: &str, shard_count: u32) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(logical_path.as_bytes());
-    hasher.finalize() % BASE_SNAPSHOT_SHARD_COUNT as u32
+    hasher.finalize() % shard_count
 }
 
 fn base_snapshot_shard_fingerprint(files: &[BaseSnapshotInputFile]) -> String {

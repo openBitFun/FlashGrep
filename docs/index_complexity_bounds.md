@@ -266,10 +266,10 @@ theorem 1 against the files it wrote.
 ## Theorem 2 — workspace total
 
 A workspace is a base snapshot plus an overlay, and a base snapshot spreads its
-documents over `BASE_SNAPSHOT_SHARD_COUNT = 16` shards
-([`src/index_engine/workspace/base_snapshot.rs:130`](../src/index_engine/workspace/base_snapshot.rs#L130)),
-each shard a segment. Writing `m = m_base + m_o ≤ 16 + 12 = 28` for the segment
-count and summing theorem 1 over the shards,
+documents over `S ≤ 16` shards, each a segment, where `S` comes from the corpus
+size ([`src/index_engine/workspace/base_snapshot/reuse.rs:215`](../src/index_engine/workspace/base_snapshot/reuse.rs#L215)).
+Writing `m = m_base + m_o ≤ S + 12` for the segment count and summing theorem 1
+over the shards,
 
 ```
 T_ws = Σ_j (304 + 12·K_j + Σ_t cost_j(t) + 72·N_j + S_j)  +  M
@@ -292,14 +292,17 @@ key that exists in a shard has at least one posting there:
 so `17 · Σ_j K_j ≤ 17 · P` and the workspace total collapses to
 
 ```
-T_ws ≤ 304 · 28 + 22 · P + 72 · N + S + M = O(P + N + S + M) = O(N · n̄ · W + S + M)
+T_ws ≤ 304 · (S + 12) + 22 · P + 72 · N + S + M = O(P + N + S + M) = O(N · n̄ · W + S + M)
 ```
 
-Sharding multiplies the term dictionary by up to sixteen, but that factor is
-absorbed into a constant on the posting volume, so it does not change the
-asymptotics. What it does change is the *coefficient*: at the measured ratio of
-`Σ_j K_j / P ≈ 0.56` for the 2.05 MB corpus, the term dictionary is the largest of
-the three files, larger than the postings themselves.
+Sharding multiplies the term dictionary by up to sixteen and frames the postings
+once per `(term, shard)`, but both factors are absorbed into a constant on the
+posting volume, so neither changes the asymptotics. What they change is the
+*coefficient*: the term dictionary and the framing both scale with `Σ_j K_j`, so
+the shard count is the parameter that sets how much of a workspace is key table
+rather than postings. At sixteen shards the term dictionary is the largest of the
+three files on the corpora measured below; at the count the build now derives it
+stops being.
 
 **Dense corollary.** When every shard holds at most 128 documents, theorem 1's
 sharpened form applies per shard and the workspace bound becomes exact:
@@ -342,77 +345,17 @@ totals a 16-shard workspace produced, summed over its segments, so `K` here is
 | Greek, 6.2 MB | 3..8 | 400 | 205,568 | 469,135 | 774,302 |
 | Greek, 6.2 MB | 5..16 | 400 | 382,436 | 576,075 | 774,302 |
 
-`min..max`, so `K` here is `Σ_j K_j` and `N` is `Σ_j N_j`, both summed over the
-segments of one workspace.
-
 The same builds produced the fold and fallback measurements quoted in
 [`src/tokenizer/mod.rs`](../src/tokenizer/mod.rs) and in the pull request that
 introduced `tokenizer::fold`. The per-segment identity behind these sums is what
 `bounds::term_dict_bytes_follow_the_key_count` and the workspace table below
 check directly.
-
-## What the shard count costs
-
-Sharding is the one place where the workspace total departs from a global
-dictionary, so it is worth pricing. The policy is
-`base_snapshot_shard_id(path) = crc32(path) % 16`
-([`src/index_engine/workspace/base_snapshot/reuse.rs:215`](../src/index_engine/workspace/base_snapshot/reuse.rs#L215)),
-a fixed constant. Only the term dictionary is duplicated: every document lives in
-exactly one shard, so `P` and `N` are identical for any shard count, and the
-postings file is unchanged.
-
-Modelling `Σ_j K_j` with the real policy reproduces the measured shard key count
-exactly on both corpora below, so the curve is the policy rather than a guess:
-[`examples/shard_cost_model.rs`](../examples/shard_cost_model.rs) builds the
-snapshot, recovers `Σ_j K_j` from the per-shard file sizes, then replays
-`crc32(logical_path) % S` over per-document key sets.
-
-| `S` | Σ_j K_j, 2.33 MB / 213 docs | index MB | Σ_j K_j, 13.97 MB / 1288 docs | index MB | rebuild share |
-| --- | --- | --- | --- | --- | --- |
-| 1 | 189,502 | 5.90 | 85,369 | 12.76 | 100% |
-| 2 | 245,009 | 6.53 | 166,016 | 13.68 | 50% |
-| 4 | 312,786 | 7.31 | 314,104 | 15.37 | 25% |
-| 8 | 390,425 | 8.20 | 526,913 | 17.81 | 12.5% |
-| **16** | **474,185** | **9.16** | **830,811** | **21.29** | **6.2%** |
-| 32 | 562,125 | 10.17 | 1,202,866 | 25.55 | 3.1% |
-
-Inflation at `S = 16` is 2.50× on the small corpus and 9.73× on the large one;
-against the corpus bytes, the index grows from 0.91× to 1.52× at 13.97 MB and
-from 2.53× to 3.93× at 2.33 MB, where 213 files hold 189K distinct keys against
-85K for the eight-copy corpus: a corpus with no repeats has far more vocabulary
-per byte. Two things push the duplication factor toward `S`:
-
-- more documents per shard means each shard's vocabulary approaches the global
-  one, so `Σ_j K_j → S · K_global`; the eight-copy corpus already sits at 61% of
-  that limit, while the corpus of 213 distinct files reaches 16%, because a
-  shard only covers the vocabulary of the documents that land on it;
-- `K_global` grows sublinearly in corpus bytes, so the ratio worsens as a corpus
-  grows even before that saturation.
-
-Against that, the shard count buys two things, and only these: build parallelism
-across shards, and incremental reuse granularity — a base snapshot rebuild after
-one changed file re-tokenizes and rewrites one shard, which is the `rebuild share`
-column.
-
-The measured curve says the fixed `S = 16` is over-provisioned for the corpora
-that fit in a desktop index. Sizing `S` from the corpus instead — one shard per
-one or two megabytes, capped at 16 — would keep the reuse granularity where it
-matters and stop paying `12 · (Σ_j K_j − K_global)` bytes for shards whose
-vocabularies are near-identical. Alternatively the duplication can be removed
-without giving up the shard count by sharing the key table: one global dictionary
-at `12 · K_global` plus a `4`-byte offset column per shard costs
-`12 · K_global + 4 · Σ_j K_j` instead of `12 · Σ_j K_j`, which on the 13.97 MB
-workspace is 4.15 MB against 9.51 MB, a 56% saving at the same shard count.
-
-Neither is implemented; the format stores a full dictionary per segment, and
-the numbers above are what that costs.
-
 ### Workspaces
 
-Four base snapshots and one published overlay, every one spread over the shard
-count the format uses. `bound` is theorem 2 with the five-byte posting term,
-`sharp` is the dense corollary, and `Σ_j K_j` is the summed per-shard key count
-that sharding inflates:
+Four base snapshots and one published overlay, every base spread over the sixteen
+shards that were the fixed assignment when they were built. `bound` is theorem 2
+with the five-byte posting term, `sharp` is the dense corollary, and `Σ_j K_j` is
+the summed per-shard key count that sharding inflates:
 
 | corpus | `min..max` | `m` | `N` | `Σ_j K_j` | `P` | `S` | measured | `bound` | slack | `sharp` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -437,23 +380,82 @@ Reading the table:
 - Sharding dominates the small corpora. The 2.05 MB workspace carries 334 836 keys
   for 182 documents — 22 KB of term dictionary per document, because sixteen
   shards each rebuild the vocabulary of the same sources. `12 · Σ_j K_j` is
-  4.02 MB of a 6.89 MB index, larger than the postings.
+  4.02 MB of a 6.89 MB index, larger than the postings. That measurement is what
+  the next section acts on: the build no longer asks for sixteen shards on a
+  corpus this size.
 - `S` is not where the bytes go: 0.27 of the corpus in the worst case here, and
   `5 · N = 910` bytes as the only provable floor, three orders of magnitude below
   the measured 559 449.
 - The overlay is small by construction: one segment for 24 documents, and the
   merge policy caps the count at 12.
+## What the shard count costs, and the count the build chooses
+
+Sharding is the one place where a workspace departs from a global dictionary, so
+it is worth pricing exactly. Two files grow with the shard count and one does not:
+
+- the term dictionary is rebuilt *per shard*, so a term present in `k` shards is
+  paid for `k` times: `Σ_j K_j ≤ S · K_global`;
+- the postings are framed once per `(term, shard)`, which is why lemma 4 writes
+  the file as `P + 5 · Σ_j K_j`: the entries `P` are identical for any shard
+  count, because every document lives in exactly one shard (`Σ_j P_j = P`), but
+  the five bytes per key are paid per shard;
+- the document table is untouched, since `Σ_j N_j = N` and each record is the
+  same 72 bytes.
+
+So the count only ever trades key-table bytes for parallelism. A corpus that fits
+in a shard does not need sixteen of them, and the build used to always ask for
+sixteen. `base_snapshot_shard_count`
+([`reuse.rs:215`](../src/index_engine/workspace/base_snapshot/reuse.rs#L215))
+sizes it from the corpus instead: one to two megabytes per shard, rounded up to a
+power of two, capped at 16. Rounding to a power of two keeps the count still
+while a corpus grows — it only moves when the corpus doubles — and deriving it
+from the corpus rather than from the host keeps it identical on every machine,
+which is what the Chromium shard matrix was protecting when it rejected a
+worker-count-derived assignment.
+
+The same three corpora, built twice, once with the count pinned to the previous
+constant and once with the policy above:
+
+| corpus | shards | `Σ_j K_j` | term dict | postings + docs | index |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1.75 MB, 161 docs | 16 | 292,581 | 3.35 MB | 2.38 MB | 5.73 MB |
+| 1.75 MB, 161 docs | **1** | 85,813 | 0.98 MB | 1.40 MB | **2.38 MB** |
+| 2.34 MB, 213 docs | 16 | 476,836 | 5.46 MB | 3.75 MB | 9.21 MB |
+| 2.34 MB, 213 docs | **2** | 245,632 | 2.81 MB | 2.64 MB | **5.46 MB** |
+| 14.03 MB, 1288 docs | 16 | 834,068 | 9.55 MB | 11.83 MB | 21.38 MB |
+| 14.03 MB, 1288 docs | **8** | 529,419 | 6.06 MB | 10.42 MB | **16.48 MB** |
+
+The index shrinks by 58%, 41% and 23% on the three corpora, and the postings file
+shrinks with it even though its entry count is identical — the framing term is
+the difference. `Σ_j K_j` keeps growing toward `S · K_global` as shards get
+bigger, so the curve is not flat: the 14.03 MB corpus still duplicates its 85,813
+key vocabulary 6.2 times at eight shards.
+
+Two consequences that are not visible in the table. The count only moves when a
+corpus doubles, and each move renumbers the shards, so that build is a full
+rebuild: `base_snapshot_reshards_when_the_shard_count_changes` pins the two
+layouts and checks that a renumbered shard never reuses a segment from the other
+one. And the cap binds above 32 MB, so a 59 MB repository still gets sixteen
+shards of 3.7 MB each and sees no change; raising the target or the cap is the
+next lever, and it is the same trade at a different scale.
+
+The duplication can also be removed outright instead of tuned: a shared key table
+costs `12 · K_global + 4 · Σ_j K_j` where the per-shard dictionary costs
+`12 · Σ_j K_j`, which on the 14.03 MB workspace is 3.34 MB against 6.06 MB at the
+same shard count. The format still stores a full dictionary per segment; the
+numbers above are what the derived count buys without changing it.
 
 ## What this note does not prove
 
 - No wall-clock bound is claimed or tested, only operation counts and procedures.
-- The workspace segment count `m ≤ 28` is a steady-state bound. Merges run
+- The workspace segment count is bounded by the derived shard count plus the
+  overlay's `max_segments`; it is a steady-state bound, and merges run
   asynchronously, so a burst of ingests can exceed it until the merge lands.
 - `S` has no lower bound beyond the per-document framing: a compressible corpus
   can make `S` arbitrarily small relative to its byte length.
-- The workspace asymptotics treat `BASE_SNAPSHOT_SHARD_COUNT = 16` and the merge
-  policy's `max_segments` as constants. Raising either raises the coefficient,
-  not the growth class, but it does raise it linearly.
+- The workspace asymptotics treat the shard cap `16` and the merge policy's
+  `max_segments` as constants. Raising either raises the coefficient, not the
+  growth class, but it does raise it linearly.
 - The predicate that selects intervals is a *correctness* property (locality), not
   a cost property, and is proven by the tokenizer property tests, not here.
 - Nothing here bounds `S` from below, so the theorem says nothing about

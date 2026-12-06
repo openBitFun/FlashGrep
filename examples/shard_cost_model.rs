@@ -134,12 +134,15 @@ fn main() {
         }
         groups.values().map(|keys| keys.len() as u64).sum()
     };
-    println!("model check: crc32%16 predicts {} keys", sum_keys_for(16));
+    println!(
+        "model check: crc32%{shards} predicts {} keys against {shard_keys} measured",
+        sum_keys_for(shards as u32)
+    );
 
     let postings_and_docs = other_bytes;
     let measured_total = shard_term_dict_bytes + postings_and_docs;
     println!();
-    println!("S  sum_keys  inflation  term_dict_MB  index_MB  vs_S16  rebuild_share");
+    println!("S  sum_keys  inflation  term_dict_MB  index_MB*  vs_measured  rebuild_share");
     let mut best = (f64::MAX, 0u32);
     for shard_count in [1u32, 2, 3, 4, 6, 8, 12, 16, 24, 32] {
         let sum_keys = sum_keys_for(shard_count);
@@ -158,8 +161,11 @@ fn main() {
         );
     }
     println!();
+    println!("* postings and document tables are held at their measured size, so the");
+    println!("  index column prices the term dictionary only; a real build also pays per");
+    println!("  (term, shard) list framing, which grows with the shard count.");
     println!(
-        "cheapest_s={} index_MB={:.2} (S=16 measured {:.2} MB, {:.2}x more)",
+        "cheapest_s={} index_MB={:.2} (measured {:.2} MB at {shards} shard(s), {:.2}x more)",
         best.1,
         best.0 / (1024.0 * 1024.0),
         measured_total as f64 / (1024.0 * 1024.0),

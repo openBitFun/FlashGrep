@@ -3,6 +3,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
+use proptest::prelude::*;
 use tempfile::TempDir;
 
 use super::{
@@ -297,11 +298,14 @@ fn sharded_base_snapshot_reuses_unchanged_segment_files_via_hard_links() {
     let storage = temp.path().join("index");
     std::fs::create_dir_all(&repo).expect("repo dir should succeed");
 
+    // Two shards, so that one shard can be changed while the other is reused.
+    let shard_count = 2;
+    super::set_shard_count_override(shard_count);
     let mut shard_paths = std::collections::HashMap::<u32, std::path::PathBuf>::new();
     for index in 0..256 {
         let path = repo.join(format!("file-{index:03}.txt"));
         std::fs::write(&path, format!("TOKEN_{index:03}\n")).expect("write should succeed");
-        let shard_id = super::base_snapshot_shard_id(&format!("file-{index:03}.txt"));
+        let shard_id = super::base_snapshot_shard_id(&format!("file-{index:03}.txt"), shard_count);
         shard_paths.entry(shard_id).or_insert(path);
         if shard_paths.len() >= 2 {
             break;
@@ -410,11 +414,13 @@ fn sharded_base_snapshot_reports_incremental_tokenizing_progress() {
     let storage = temp.path().join("index");
     std::fs::create_dir_all(&repo).expect("repo dir should succeed");
 
+    let shard_count = 2;
+    super::set_shard_count_override(shard_count);
     let target_shard_id = 0;
     let mut file_count = 0usize;
     for index in 0..10_000 {
         let file_name = format!("file-{index:05}.txt");
-        if super::base_snapshot_shard_id(&file_name) != target_shard_id {
+        if super::base_snapshot_shard_id(&file_name, shard_count) != target_shard_id {
             continue;
         }
         std::fs::write(repo.join(&file_name), format!("TOKEN_{index:05}\n"))
@@ -744,5 +750,115 @@ fn full_rebuild_has_a_distinct_base_publication_identity() {
     assert_eq!(
         first.source, second.source,
         "same corpus can have a different publication"
+    );
+}
+
+#[test]
+fn base_snapshot_shard_count_follows_the_corpus() {
+    let megabyte = 1024 * 1024;
+    for (total_bytes, shard_count) in [
+        (0, 1),
+        (megabyte, 1),
+        (2 * megabyte, 1),
+        (2 * megabyte + 1, 2),
+        (4 * megabyte, 2),
+        (4 * megabyte + 1, 4),
+        (16 * megabyte, 8),
+        (32 * megabyte, 16),
+        (64 * megabyte, 16),
+        (u64::MAX, 16),
+    ] {
+        assert_eq!(
+            super::base_snapshot_shard_count(total_bytes),
+            shard_count,
+            "{total_bytes} bytes should spread over {shard_count} shard(s)"
+        );
+    }
+}
+
+proptest! {
+    /// A shard covers one to two megabytes of source, so its slice of the
+    /// vocabulary is a fraction of the global one rather than a copy of it, and
+    /// the count is a power of two below the cap.
+    #[test]
+    fn shard_count_keeps_shards_between_one_and_two_megabytes(
+        total_bytes in 0u64..=256 * 1024 * 1024
+    ) {
+        let megabyte = 1024 * 1024;
+        let shard_count = super::base_snapshot_shard_count(total_bytes);
+        prop_assert!(shard_count.is_power_of_two());
+        prop_assert!(shard_count <= super::BASE_SNAPSHOT_MAX_SHARD_COUNT);
+        if shard_count < super::BASE_SNAPSHOT_MAX_SHARD_COUNT {
+            prop_assert!(
+                total_bytes <= u64::from(shard_count) * super::BASE_SNAPSHOT_TARGET_SHARD_BYTES
+            );
+        }
+        if shard_count > 1 {
+            prop_assert!(total_bytes > u64::from(shard_count) * megabyte);
+        }
+    }
+}
+
+#[test]
+fn base_snapshot_reshards_when_the_shard_count_changes() {
+    let temp = TempDir::new().expect("temp dir");
+    let repo = temp.path().join("repo");
+    let storage = temp.path().join("index");
+    std::fs::create_dir_all(&repo).expect("repo dir should succeed");
+
+    // Enough names to fill every shard the test asks for.
+    let mut names = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for index in 0..10_000 {
+        let name = format!("file-{index:05}.txt");
+        let quarter = &mut names[super::base_snapshot_shard_id(&name, 4) as usize];
+        if quarter.len() < 8 {
+            quarter.push(name);
+        }
+        if names.iter().all(|quarter| quarter.len() == 8) {
+            break;
+        }
+    }
+    let names = names.concat();
+    assert_eq!(names.len(), 32);
+    for name in &names {
+        std::fs::write(repo.join(name), format!("{name}\nTOKEN token\n"))
+            .expect("write should succeed");
+    }
+
+    let build_config = build_config(&repo, &storage);
+    let repo_id = RepoId("repo".into());
+    super::set_shard_count_override(2);
+    WorkspaceBaseSnapshotIndex::build_with_options(
+        &build_config,
+        &repo_id,
+        BaseSnapshotBuildOptions::default(),
+    )
+    .expect("build should succeed");
+    let spread = WorkspaceBaseSnapshotIndex::read_snapshot_metadata(&build_config)
+        .expect("metadata should load")
+        .expect("metadata should exist");
+    assert_eq!(spread.shards.len(), 2);
+    assert_eq!(spread.doc_count, Some(names.len()));
+
+    // Merging both shards into one renumbers every document, so no segment from
+    // the two-shard layout may be reused, and the document count stays exact.
+    super::set_shard_count_override(1);
+    WorkspaceBaseSnapshotIndex::rebuild_with_options(
+        &build_config,
+        &repo_id,
+        BaseSnapshotBuildOptions::default(),
+    )
+    .expect("rebuild should succeed");
+    let merged = WorkspaceBaseSnapshotIndex::read_snapshot_metadata(&build_config)
+        .expect("metadata should load")
+        .expect("metadata should exist");
+    assert_eq!(merged.shards.len(), 1);
+    assert_eq!(merged.doc_count, Some(names.len()));
+    assert!(
+        merged.shards.iter().all(|shard| spread
+            .shards
+            .iter()
+            .all(|previous| previous.segment_id != shard.segment_id)),
+        "a renumbered shard must not reuse a segment from the other layout"
     );
 }
