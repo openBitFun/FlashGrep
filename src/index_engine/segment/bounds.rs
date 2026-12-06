@@ -426,6 +426,12 @@ struct SegmentLayout {
 
 fn read_segment_layout(dir: &Path) -> SegmentLayout {
     let term_dict = fs::read(dir.join("term_dict.bin")).expect("read term dict");
+    assert_ne!(
+        u32::from_le_bytes(term_dict[12..16].try_into().expect("flags")),
+        1,
+        "{} is a shard of a sharded snapshot: its keys live in the vocabulary, so this fixture reader cannot derive them",
+        dir.display()
+    );
     let postings = fs::read(dir.join("postings.bin")).expect("read postings");
     let docs = fs::read(dir.join(DOCS_FILE)).expect("read documents");
 

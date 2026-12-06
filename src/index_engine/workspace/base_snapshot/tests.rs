@@ -946,10 +946,11 @@ fn sharded_base_snapshot_shares_one_vocabulary_across_its_shards() {
                 .join("term_dict.bin"),
         )
         .expect("shard dictionary");
+        let key_count = u32::from_le_bytes(dictionary[16..20].try_into().unwrap()) as usize;
         assert_eq!(
             dictionary.len(),
-            TERM_DICT_HEADER_LEN,
-            "a shared shard stores only its marker"
+            TERM_DICT_HEADER_LEN + 4 * key_count,
+            "a shared shard stores only its offset column"
         );
         assert_eq!(
             u32::from_le_bytes(dictionary[12..16].try_into().unwrap()),
@@ -1140,6 +1141,148 @@ fn sharded_base_snapshot_keeps_reused_shards_and_swaps_only_the_vocabulary() {
     assert!(
         response.results.matched_lines > 0,
         "the reused shard still answers through the new vocabulary"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn a_document_edit_that_keeps_the_key_set_reuses_the_vocabulary() {
+    let temp = TempDir::new().expect("temp dir");
+    let repo = temp.path().join("repo");
+    let storage = temp.path().join("index");
+    std::fs::create_dir_all(&repo).expect("repo dir should succeed");
+
+    let shard_count = 2;
+    super::set_shard_count_override(shard_count);
+    let mut by_shard = std::collections::BTreeMap::<u32, Vec<String>>::new();
+    for index in 0..400 {
+        let file_name = format!("file-{index:03}.txt");
+        let shard_id = super::base_snapshot_shard_id(&file_name, shard_count);
+        // Every document carries a marker plus a long uniform run, so its grams
+        // are a fixed set that survives stretching the run.
+        std::fs::write(
+            repo.join(&file_name),
+            format!("TOKEN_{index:03} {}\n", "a".repeat(40)),
+        )
+        .expect("write should succeed");
+        by_shard.entry(shard_id).or_default().push(file_name);
+        if by_shard.len() == 2 && by_shard.values().all(|files| files.len() >= 2) {
+            break;
+        }
+    }
+    assert_eq!(by_shard.len(), 2);
+    let edited_shard = *by_shard.keys().min().expect("shard");
+    let edited_file = by_shard[&edited_shard][0].clone();
+    let untouched_shard = *by_shard.keys().max().expect("shard");
+
+    let build_config = build_config(&repo, &storage);
+    let repo_id = RepoId("repo".into());
+    WorkspaceBaseSnapshotIndex::build_with_options(
+        &build_config,
+        &repo_id,
+        BaseSnapshotBuildOptions::default(),
+    )
+    .expect("initial build should succeed");
+
+    let index_root = WorkspaceBaseSnapshotIndex::index_root(&build_config);
+    let first_manifest = FileManifestStore::open(&index_root)
+        .expect("manifest store")
+        .load_current()
+        .expect("manifest");
+    let first_vocabulary = first_manifest
+        .vocabulary
+        .clone()
+        .expect("shared vocabulary");
+    let vocabulary_inode = std::fs::metadata(index_root.join(&first_vocabulary.file))
+        .expect("vocabulary")
+        .ino();
+
+    let shard_of_segment = |segment_id: &str| -> u32 {
+        let dictionary = std::fs::read(
+            index_root
+                .join("segments")
+                .join(segment_id)
+                .join("term_dict.bin"),
+        )
+        .expect("dictionary");
+        u32::from_le_bytes(dictionary[20..24].try_into().unwrap())
+    };
+    let untouched_segment = first_manifest
+        .active_segments
+        .iter()
+        .map(|segment| segment.id.0.clone())
+        .find(|segment_id| shard_of_segment(segment_id) == untouched_shard)
+        .expect("the untouched shard has a segment");
+    let untouched_dir = index_root.join("segments").join(&untouched_segment);
+    let untouched_inodes = (["postings.bin", "docs.bin", "term_dict.bin"].map(|name| {
+        (
+            name,
+            std::fs::metadata(untouched_dir.join(name))
+                .expect("reused shard file")
+                .ino(),
+        )
+    }));
+
+    // Stretching the uniform run adds postings but no gram: the shard's key set
+    // does not move, so the level above the shards must not move either.
+    let edited_marker = edited_file
+        .trim_start_matches("file-")
+        .trim_end_matches(".txt")
+        .to_string();
+    std::fs::write(
+        repo.join(&edited_file),
+        format!("TOKEN_{edited_marker} {}\n", "a".repeat(120)),
+    )
+    .expect("rewrite should succeed");
+
+    WorkspaceBaseSnapshotIndex::build_with_options(
+        &build_config,
+        &repo_id,
+        BaseSnapshotBuildOptions::default(),
+    )
+    .expect("second build should succeed");
+
+    let second_manifest = FileManifestStore::open(&index_root)
+        .expect("manifest store")
+        .load_current()
+        .expect("manifest");
+    let second_vocabulary = second_manifest
+        .vocabulary
+        .clone()
+        .expect("shared vocabulary");
+    assert_eq!(
+        second_vocabulary.file, first_vocabulary.file,
+        "the vocabulary is a function of the key sets, which did not change"
+    );
+    assert_eq!(
+        std::fs::metadata(index_root.join(&second_vocabulary.file))
+            .expect("vocabulary")
+            .ino(),
+        vocabulary_inode,
+        "an unchanged vocabulary keeps the file a reader may be mapping"
+    );
+    for (name, inode) in untouched_inodes {
+        assert_eq!(
+            std::fs::metadata(untouched_dir.join(name))
+                .expect("reused shard file")
+                .ino(),
+            inode,
+            "{name} of the untouched shard must stay put"
+        );
+    }
+
+    let engine = crate::search_engine::SearchEngine::new(build_config.clone());
+    let query = crate::QueryConfig {
+        regex_pattern: "aaaaaa".into(),
+        patterns: vec!["aaaaaa".into()],
+        ..crate::QueryConfig::default()
+    };
+    let response = engine
+        .search(&query, crate::SearchPolicy::IndexOnly)
+        .expect("index search should succeed");
+    assert!(
+        response.results.matched_lines >= 2,
+        "the edited document is still findable through the reused vocabulary"
     );
 }
 

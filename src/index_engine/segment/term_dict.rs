@@ -21,8 +21,8 @@ use crate::{
     AppError, Result,
 };
 
-pub(crate) const TERM_DICT_MAGIC: &[u8; 8] = b"CGTERM02";
-pub(crate) const TERM_DICT_VERSION: u32 = 6;
+pub(crate) const TERM_DICT_MAGIC: &[u8; 8] = b"CGTERM03";
+pub(crate) const TERM_DICT_VERSION: u32 = 7;
 const POSTING_GRAM_LEN: usize = 3;
 const TERM_FLAGS_OFFSET: u64 = 12;
 const TERM_COUNT_OFFSET: u64 = 16;
@@ -31,8 +31,11 @@ const TERM_DICT_BUCKET_COUNT: usize = 64;
 /// magic + version + flags + key count + shard index + bucket counts.
 pub(crate) const TERM_DICT_HEADER_LEN: usize = 24 + TERM_DICT_BUCKET_COUNT * 4;
 pub(crate) const TERM_DICT_ENTRY_LEN: usize = 12;
-/// The dictionary carries no entries and defers to the snapshot vocabulary.
+/// The dictionary carries no keys and defers to the snapshot vocabulary; what it
+/// does carry is its own four-byte postings offset per key.
 pub(crate) const TERM_FLAG_EXTERNAL: u32 = 1;
+/// Width of one entry of a shard's offset column.
+pub(crate) const TERM_DICT_EXTERNAL_ENTRY_LEN: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TermDictionaryStats {
@@ -48,9 +51,10 @@ pub struct TermDictEntry {
 /// A segment's view of its term dictionary.
 ///
 /// A self-contained segment (overlay, delta, merge output) stores its keys and
-/// offsets inline. A sharded base snapshot stores both once, in the snapshot
-/// [`Vocabulary`], and its segment keeps only a header that names its slice, so
-/// the shards never duplicate the key table.
+/// offsets inline. A shard of a base snapshot defers the *keys* to the snapshot
+/// [`Vocabulary`] and keeps only its own offset column, one `u32` per key it posts
+/// to, so the shards never duplicate the key table and the vocabulary never moves
+/// when only postings move.
 #[derive(Debug)]
 pub struct TermDictionary {
     source: DictionarySource,
@@ -68,6 +72,8 @@ enum DictionarySource {
     External {
         vocabulary: Arc<Vocabulary>,
         shard: usize,
+        /// The shard's own offset column, indexed by the vocabulary's rank.
+        mmap: Mmap,
     },
 }
 
@@ -217,27 +223,28 @@ pub(crate) fn write_term_dict_file<V: AsRef<[u32]>>(
     Ok(())
 }
 
-/// The 280-byte dictionary a shard of a sharded snapshot stores: its key count
-/// and the slice of the snapshot vocabulary it posts through. It carries no keys
-/// of its own, and its bytes depend only on the shard, so it stays immutable
-/// across builds.
-pub(crate) fn write_term_dict_marker(
+/// The dictionary a shard of a sharded snapshot stores: its key count, the slice of
+/// the snapshot vocabulary it posts through, and its own postings offsets in
+/// global position order. Its bytes depend only on the shard's own documents, so a
+/// shard that did not change stays byte identical across builds.
+pub(crate) fn write_external_term_dict(
     path: &Path,
     shard_index: u32,
-    key_count: usize,
+    offsets: &[u32],
 ) -> Result<()> {
-    fs::write(path, term_dict_marker_bytes(shard_index, key_count)?)?;
+    fs::write(path, external_term_dict_bytes(shard_index, offsets)?)?;
     Ok(())
 }
 
-pub(crate) fn term_dict_marker_bytes(shard_index: u32, key_count: usize) -> Result<Vec<u8>> {
-    let mut buffer = Vec::with_capacity(TERM_DICT_HEADER_LEN);
+pub(crate) fn external_term_dict_bytes(shard_index: u32, offsets: &[u32]) -> Result<Vec<u8>> {
+    let mut buffer =
+        Vec::with_capacity(TERM_DICT_HEADER_LEN + TERM_DICT_EXTERNAL_ENTRY_LEN * offsets.len());
     buffer.write_all(TERM_DICT_MAGIC)?;
     write_u32(&mut buffer, TERM_DICT_VERSION)?;
     write_u32(&mut buffer, TERM_FLAG_EXTERNAL)?;
     write_u32(
         &mut buffer,
-        u32::try_from(key_count).map_err(|_| {
+        u32::try_from(offsets.len()).map_err(|_| {
             AppError::ValueOutOfRange("term dictionary key count exceeds u32 range".into())
         })?,
     )?;
@@ -245,7 +252,15 @@ pub(crate) fn term_dict_marker_bytes(shard_index: u32, key_count: usize) -> Resu
     for _ in 0..TERM_DICT_BUCKET_COUNT {
         write_u32(&mut buffer, 0)?;
     }
+    for offset in offsets {
+        write_u32(&mut buffer, *offset)?;
+    }
     Ok(buffer)
+}
+
+pub(crate) fn external_term_dict_offset(mmap: &[u8], index: usize) -> u32 {
+    let start = TERM_DICT_HEADER_LEN + TERM_DICT_EXTERNAL_ENTRY_LEN * index;
+    u32::from_le_bytes(mmap[start..start + 4].try_into().expect("offset"))
 }
 
 pub(crate) fn ordered_posting_keys<V>(posting_lists: &HashMap<u64, V>) -> Vec<u64> {
@@ -348,7 +363,14 @@ pub(crate) fn read_term_dict_entries(
                     vocabulary.shard_key_count(shard)
                 )));
             }
-            vocabulary.entries(shard)
+            let mut entries = Vec::with_capacity(header.count);
+            for (index, key) in vocabulary.shard_keys(shard).into_iter().enumerate() {
+                entries.push(TermDictEntry {
+                    key,
+                    postings_offset: external_term_dict_offset(&bytes, index),
+                });
+            }
+            Ok(entries)
         }
         None => {
             let mut cursor = Cursor::new(bytes.as_slice());
@@ -408,7 +430,11 @@ impl TermDictionary {
                         vocabulary.shard_key_count(shard)
                     )));
                 }
-                DictionarySource::External { vocabulary, shard }
+                DictionarySource::External {
+                    vocabulary,
+                    shard,
+                    mmap,
+                }
             }
             None => DictionarySource::Inline {
                 bucket_ranges: Self::bucket_ranges(&mmap)?.into(),
@@ -460,9 +486,20 @@ impl TermDictionary {
                 shard_index: None,
             });
         }
-        if bytes.len() != TERM_DICT_HEADER_LEN {
+        let expected_len = TERM_DICT_HEADER_LEN
+            .checked_add(
+                count
+                    .checked_mul(TERM_DICT_EXTERNAL_ENTRY_LEN)
+                    .ok_or_else(|| {
+                        AppError::ValueOutOfRange("term dict size exceeds usize range".into())
+                    })?,
+            )
+            .ok_or_else(|| {
+                AppError::ValueOutOfRange("term dict size exceeds usize range".into())
+            })?;
+        if bytes.len() != expected_len {
             return Err(AppError::InvalidIndex(format!(
-                "external term dict must be {TERM_DICT_HEADER_LEN} bytes, got {}",
+                "external term dict must be {expected_len} bytes, got {}",
                 bytes.len()
             )));
         }
@@ -501,8 +538,13 @@ impl TermDictionary {
 
     pub fn postings_offset(&self, key: u64) -> Option<u32> {
         match &self.source {
-            DictionarySource::External { vocabulary, shard } => {
-                vocabulary.postings_offset(*shard, key)
+            DictionarySource::External {
+                vocabulary,
+                shard,
+                mmap,
+            } => {
+                let index = vocabulary.offset_index(*shard, key)?;
+                Some(external_term_dict_offset(mmap, index))
             }
             DictionarySource::Inline {
                 mmap,

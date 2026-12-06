@@ -1,22 +1,27 @@
 //! The shared vocabulary of a sharded base snapshot.
 //!
 //! The shards of a base snapshot overlap heavily, so storing the key table once
-//! and per shard only what the shard actually posts to is smaller than storing
-//! `8 + 4` bytes per key per shard. The shared part is the sorted key list; the
-//! per-shard part is a presence bitmap over the *global* key positions, the rank
-//! table that turns a position into an index into the shard's offsets, and the
-//! shard's own offsets in global position order:
+//! and per shard only a presence map is smaller than storing `8 + 4` bytes per key
+//! per shard. The shared part is the sorted key list and each shard's presence
+//! bitmap with its rank table; the shard's own offsets stay in its own
+//! `term_dict.bin`, because they move whenever that shard's postings move:
 //!
 //! ```text
-//! vocab = header (280) + shard key counts (4 · S) + keys (8 · K_g)
-//!       + Σ_j [ ceil(K_g / 8) bitmap + 4 · ceil(K_g / 512) ranks + 4 · K_j offsets ]
+//! vocab     = header (280) + shard key counts (4 · S) + keys (8 · K_g)
+//!           + Σ_j [ ceil(K_g / 8) bitmap + 4 · ceil(K_g / 512) ranks ]
+//! term_dict = header (280) + 4 · K_j offsets, indexed by the rank
 //! ```
 //!
-//! `postings_offset(shard, key)` is one bisection of the shared key list, one bit
-//! test, one rank and one `u32` read; a key the shard does not post to stops at
-//! the bit test. The file is named after its own bytes, so a publish never
-//! rewrites a vocabulary a reader may still be mapping: the manifest names the
-//! file, and a new vocabulary is a new file.
+//! Keeping the offsets in the shard is what makes the vocabulary a function of the
+//! key sets alone: an edit that adds no new gram leaves the file byte identical, so
+//! the publish path keeps the file it already has instead of rewriting it, and the
+//! total dictionary size is the same either way (`4 · K_j` is paid in both shapes).
+//!
+//! `offset_index(shard, key)` is one bisection of the shared key list, one bit test
+//! and one rank; a key the shard does not post to stops at the bit test. The file is
+//! named after its own bytes, so a publish never rewrites a vocabulary a reader may
+//! still be mapping: the manifest names the file, and a new vocabulary is a new
+//! file.
 
 use std::{
     fs::{self, File},
@@ -32,8 +37,8 @@ use crate::{
     AppError, Result,
 };
 
-pub(crate) const VOCAB_MAGIC: &[u8; 8] = b"CGVOCAB1";
-pub(crate) const VOCAB_VERSION: u32 = 1;
+pub(crate) const VOCAB_MAGIC: &[u8; 8] = b"CGVOCAB2";
+pub(crate) const VOCAB_VERSION: u32 = 2;
 pub(crate) const VOCAB_FILE_PREFIX: &str = "vocab-";
 const VOCAB_BUCKET_COUNT: usize = 64;
 /// magic + version + key count + shard count + flags + bucket counts.
@@ -54,14 +59,15 @@ pub(crate) struct VocabularyImage {
     keys: Vec<u64>,
     /// Per shard, the global position of each entry, ascending.
     shard_positions: Vec<Vec<u32>>,
-    /// Per shard, the postings offset aligned with `shard_positions`.
-    shard_offsets: Vec<Vec<u32>>,
 }
 
 impl VocabularyImage {
-    pub(crate) fn new(shards: Vec<Vec<TermDictEntry>>) -> Result<Self> {
+    /// Returns the image and, per shard, the postings offsets in global position
+    /// order — exactly the array the shard writes into its own dictionary, where
+    /// the rank of a key indexes it.
+    pub(crate) fn new(shards: &[Vec<TermDictEntry>]) -> Result<(Self, Vec<Vec<u32>>)> {
         let mut keys = Vec::new();
-        for entries in &shards {
+        for entries in shards {
             keys.extend(entries.iter().map(|entry| entry.key));
         }
         keys.sort_unstable_by_key(|key| (term_dict_bucket_id(*key), *key));
@@ -69,7 +75,7 @@ impl VocabularyImage {
 
         let mut shard_positions = Vec::with_capacity(shards.len());
         let mut shard_offsets = Vec::with_capacity(shards.len());
-        for entries in &shards {
+        for entries in shards {
             let mut positions = Vec::with_capacity(entries.len());
             let mut offsets = Vec::with_capacity(entries.len());
             let mut ordered = entries
@@ -98,11 +104,13 @@ impl VocabularyImage {
             shard_offsets.push(offsets);
         }
 
-        Ok(Self {
-            keys,
-            shard_positions,
+        Ok((
+            Self {
+                keys,
+                shard_positions,
+            },
             shard_offsets,
-        })
+        ))
     }
 
     pub(crate) fn key_count(&self) -> usize {
@@ -110,14 +118,14 @@ impl VocabularyImage {
     }
 
     pub(crate) fn shard_count(&self) -> usize {
-        self.shard_offsets.len()
+        self.shard_positions.len()
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         let key_count = u32::try_from(self.keys.len()).map_err(|_| {
             AppError::ValueOutOfRange("vocabulary key count exceeds u32 range".into())
         })?;
-        let shard_count = u32::try_from(self.shard_offsets.len()).map_err(|_| {
+        let shard_count = u32::try_from(self.shard_positions.len()).map_err(|_| {
             AppError::ValueOutOfRange("vocabulary shard count exceeds u32 range".into())
         })?;
 
@@ -142,8 +150,7 @@ impl VocabularyImage {
             bytes.write_all(&key.to_le_bytes())?;
         }
 
-        for (positions, offsets) in self.shard_positions.iter().zip(&self.shard_offsets) {
-            debug_assert_eq!(positions.len(), offsets.len());
+        for positions in &self.shard_positions {
             let mut bitmap = vec![0u8; bitmap_len(self.keys.len())];
             for position in positions {
                 let position = *position as usize;
@@ -156,9 +163,6 @@ impl VocabularyImage {
                 bytes.write_all(&rank.to_le_bytes())?;
                 rank += superblock.iter().map(|byte| byte.count_ones()).sum::<u32>();
             }
-            for offset in offsets {
-                bytes.write_all(&offset.to_le_bytes())?;
-            }
         }
         Ok(bytes)
     }
@@ -169,7 +173,6 @@ impl VocabularyImage {
             + 4 * self.shard_positions.len()
             + 8 * key_count
             + self.shard_positions.len() * (bitmap_len(key_count) + rank_len(key_count))
-            + 4 * self.shard_offsets.iter().map(Vec::len).sum::<usize>()
     }
 
     /// Content address: the name is a function of the bytes it names, so a
@@ -189,7 +192,7 @@ impl VocabularyImage {
         Ok(VocabularyArtifact {
             name,
             key_count: self.keys.len(),
-            shard_count: self.shard_offsets.len(),
+            shard_count: self.shard_positions.len(),
             size_bytes: bytes.len() as u64,
         })
     }
@@ -238,7 +241,6 @@ pub(crate) struct Vocabulary {
 struct ShardSlice {
     bitmap_start: usize,
     rank_start: usize,
-    offsets_start: usize,
 }
 
 impl Vocabulary {
@@ -300,13 +302,12 @@ impl Vocabulary {
         let rank_len = rank_len(key_count);
         let mut shard_slices = Vec::with_capacity(shard_count);
         let mut cursor = keys_start + 8 * key_count;
-        for count in &shard_key_counts {
+        for _ in 0..shard_count {
             shard_slices.push(ShardSlice {
                 bitmap_start: cursor,
                 rank_start: cursor + bitmap_len,
-                offsets_start: cursor + bitmap_len + rank_len,
             });
-            cursor += bitmap_len + rank_len + 4 * *count as usize;
+            cursor += bitmap_len + rank_len;
         }
         if cursor != bytes.len() {
             return Err(AppError::InvalidIndex(format!(
@@ -358,29 +359,25 @@ impl Vocabulary {
         self.shard_key_counts[shard] as usize
     }
 
-    pub(crate) fn postings_offset(&self, shard: usize, key: u64) -> Option<u32> {
-        let rank = self.rank_of(shard, self.position(key)?)?;
-        Some(self.offset_at(shard, rank))
+    /// `Some(index into the shard's own offset column)` when the shard posts to
+    /// `key`. The index is the rank, and the column it indexes is the shard's
+    /// `term_dict.bin`.
+    pub(crate) fn offset_index(&self, shard: usize, key: u64) -> Option<usize> {
+        Some(self.rank_of(shard, self.position(key)?)? as usize)
     }
 
-    /// Every entry of one shard, ascending by key. This is what the next build
-    /// reads to reuse a shard and what the tests compare against a per-shard
-    /// dictionary.
-    pub(crate) fn entries(&self, shard: usize) -> Result<Vec<TermDictEntry>> {
-        let mut entries = Vec::with_capacity(self.shard_key_count(shard));
+    /// The keys one shard posts to, in global order, so a caller that owns the
+    /// shard's offset column can rebuild its entries.
+    pub(crate) fn shard_keys(&self, shard: usize) -> Vec<u64> {
         let bitmap = self.bitmap(shard);
-        let mut rank = 0u32;
+        let mut keys = Vec::with_capacity(self.shard_key_count(shard));
         for position in 0..self.key_count {
             if bitmap[position / 8] & (1 << (position % 8)) == 0 {
                 continue;
             }
-            entries.push(TermDictEntry {
-                key: self.key(position),
-                postings_offset: self.offset_at(shard, rank),
-            });
-            rank += 1;
+            keys.push(self.key(position));
         }
-        Ok(entries)
+        keys
     }
 
     fn position(&self, key: u64) -> Option<usize> {
@@ -400,11 +397,6 @@ impl Vocabulary {
         debug_assert!(position < self.key_count);
         let start = VOCAB_HEADER_LEN + 4 * self.shard_key_counts.len() + 8 * position;
         u64::from_le_bytes(self.mmap[start..start + 8].try_into().expect("key"))
-    }
-
-    fn offset_at(&self, shard: usize, rank: u32) -> u32 {
-        let start = self.shard_slices[shard].offsets_start + 4 * rank as usize;
-        u32::from_le_bytes(self.mmap[start..start + 4].try_into().expect("offset"))
     }
 
     fn bitmap(&self, shard: usize) -> &[u8] {
@@ -474,6 +466,19 @@ mod tests {
         Vocabulary::open(&dir.join(&artifact.name)).expect("open vocabulary")
     }
 
+    /// The offset of `key` in `shard`, read the way a segment dictionary reads it:
+    /// the vocabulary gives the index, the shard's own column gives the value.
+    fn lookup(
+        vocabulary: &Vocabulary,
+        offsets: &[Vec<u32>],
+        shard: usize,
+        key: u64,
+    ) -> Option<u32> {
+        vocabulary
+            .offset_index(shard, key)
+            .map(|index| offsets[shard][index])
+    }
+
     #[test]
     fn shared_vocabulary_answers_every_shard_like_its_own_dictionary() {
         let temp = tempfile::tempdir().unwrap();
@@ -482,34 +487,39 @@ mod tests {
             entries(&[(1, 20), (3, 21), (4, 22)]),
             entries(&[(2, 30), (3, 31), (5, 32), (10_000, 33)]),
         ];
-        let image = VocabularyImage::new(shards.clone()).unwrap();
+        let (image, offsets) = VocabularyImage::new(&shards).unwrap();
         assert_eq!(image.key_count(), 6);
         let vocabulary = open(&image, temp.path());
 
         for (shard, expected) in shards.iter().enumerate() {
             assert_eq!(vocabulary.shard_key_count(shard), expected.len());
-            let mut entries = vocabulary.entries(shard).unwrap();
-            let mut expected = expected.clone();
-            entries.sort_by_key(|entry| entry.key);
-            expected.sort_by_key(|entry| entry.key);
-            assert_eq!(entries, expected, "shard {shard}");
-            for entry in &expected {
+            assert_eq!(offsets[shard].len(), expected.len());
+            let mut keys = expected.iter().map(|entry| entry.key).collect::<Vec<_>>();
+            keys.sort_unstable();
+            assert_eq!(vocabulary.shard_keys(shard), keys, "shard {shard}");
+            for (index, key) in keys.iter().enumerate() {
+                assert_eq!(vocabulary.offset_index(shard, *key), Some(index));
+                let expected_offset = expected
+                    .iter()
+                    .find(|entry| entry.key == *key)
+                    .expect("expected entry")
+                    .postings_offset;
                 assert_eq!(
-                    vocabulary.postings_offset(shard, entry.key),
-                    Some(entry.postings_offset)
+                    lookup(&vocabulary, &offsets, shard, *key),
+                    Some(expected_offset)
                 );
             }
         }
-        assert_eq!(vocabulary.postings_offset(2, 10_000), Some(33));
-        assert_eq!(vocabulary.postings_offset(1, 10_000), None);
-        assert_eq!(vocabulary.postings_offset(0, 4), None);
+        assert_eq!(lookup(&vocabulary, &offsets, 2, 10_000), Some(33));
+        assert_eq!(vocabulary.offset_index(1, 10_000), None);
+        assert_eq!(vocabulary.offset_index(0, 4), None);
     }
 
     #[test]
     fn vocabulary_names_its_own_bytes_and_rejects_a_truncated_file() {
         let temp = tempfile::tempdir().unwrap();
-        let first = VocabularyImage::new(vec![entries(&[(1, 10), (2, 11)])]).unwrap();
-        let second = VocabularyImage::new(vec![entries(&[(1, 20), (2, 21)])]).unwrap();
+        let (first, _) = VocabularyImage::new(&[entries(&[(1, 10), (2, 11)])]).unwrap();
+        let (second, _) = VocabularyImage::new(&[entries(&[(1, 20), (3, 21)])]).unwrap();
         let first_artifact = first.write(temp.path()).unwrap();
         let second_artifact = second.write(temp.path()).unwrap();
         assert_ne!(first_artifact.name, second_artifact.name);
@@ -525,6 +535,26 @@ mod tests {
     }
 
     #[test]
+    fn the_vocabulary_is_a_function_of_the_key_sets_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        // Two builds of the same keys with shifted postings: the offsets live in
+        // the shard, so the vocabulary has to come out byte identical.
+        let (first, first_offsets) =
+            VocabularyImage::new(&[entries(&[(1, 10), (2, 11)]), entries(&[(2, 20)])]).unwrap();
+        let (second, second_offsets) =
+            VocabularyImage::new(&[entries(&[(1, 40), (2, 41)]), entries(&[(2, 50)])]).unwrap();
+        assert_eq!(first.encode().unwrap(), second.encode().unwrap());
+        assert_eq!(first.file_name().unwrap(), second.file_name().unwrap());
+        assert_ne!(first_offsets, second_offsets, "the offsets did move");
+
+        // A new key in one shard moves both files.
+        let (third, _) =
+            VocabularyImage::new(&[entries(&[(1, 40), (2, 41), (3, 42)]), entries(&[(2, 50)])])
+                .unwrap();
+        assert_ne!(first.file_name().unwrap(), third.file_name().unwrap());
+    }
+
+    #[test]
     fn rank_crosses_superblock_boundaries() {
         let temp = tempfile::tempdir().unwrap();
         // 600 keys span two 512-bit rank superblocks; the narrow shard posts to a
@@ -533,19 +563,19 @@ mod tests {
             .map(|key| (key * 7 + 1, key as u32))
             .collect::<Vec<_>>();
         let narrow = vec![(599u64 * 7 + 1, 999u32)];
-        let image = VocabularyImage::new(vec![entries(&wide), entries(&narrow)]).unwrap();
+        let (image, offsets) = VocabularyImage::new(&[entries(&wide), entries(&narrow)]).unwrap();
         let vocabulary = open(&image, temp.path());
 
-        assert_eq!(vocabulary.postings_offset(1, 599 * 7 + 1), Some(999));
-        assert_eq!(vocabulary.entries(1).unwrap().len(), 1);
+        assert_eq!(lookup(&vocabulary, &offsets, 1, 599 * 7 + 1), Some(999));
+        assert_eq!(vocabulary.shard_keys(1).len(), 1);
         for (key, offset) in &wide {
-            assert_eq!(vocabulary.postings_offset(0, *key), Some(*offset));
+            assert_eq!(lookup(&vocabulary, &offsets, 0, *key), Some(*offset));
         }
     }
 
     proptest! {
         /// The sparse layout is only sound if a bit test plus a rank lands on
-        /// exactly the offset a plain map would. This compares every position of
+        /// exactly the index a plain map would. This compares every position of
         /// every shard against that map, including keys a shard does not post to
         /// and vocabularies wider than one rank superblock.
         #[test]
@@ -581,17 +611,45 @@ mod tests {
             }
 
             let temp = tempfile::tempdir().unwrap();
-            let image = VocabularyImage::new(shards).unwrap();
+            let (image, offsets) = VocabularyImage::new(&shards).unwrap();
             let vocabulary = open(&image, temp.path());
             for (shard, map) in expected.iter().enumerate() {
+                // The column the shard's dictionary would store holds exactly the
+                // offsets of the keys the shard posts to, in global order.
+                let mut keys = map.keys().copied().collect::<Vec<_>>();
+                keys.sort_unstable_by_key(|key| (crate::index_engine::segment::term_dict_bucket_id(*key), *key));
+                let column = keys
+                    .iter()
+                    .map(|key| *map.get(key).expect("offset"))
+                    .collect::<Vec<_>>();
+                prop_assert_eq!(column, offsets[shard].clone(), "shard {} column", shard);
+
                 for key in &keys {
                     prop_assert_eq!(
-                        vocabulary.postings_offset(shard, *key),
-                        map.get(key).copied(),
+                        vocabulary.offset_index(shard, *key),
+                        Some(
+                            keys.iter()
+                                .position(|candidate| candidate == key)
+                                .expect("position")
+                        ),
                         "shard {} key {}",
                         shard,
                         key
                     );
+                    prop_assert_eq!(
+                        lookup(&vocabulary, &offsets, shard, *key),
+                        map.get(key).copied()
+                    );
+                }
+                for key in &keys {
+                    let _ = key;
+                }
+            }
+            for (shard, map) in expected.iter().enumerate() {
+                for key in &keys {
+                    if !map.contains_key(key) {
+                        prop_assert_eq!(vocabulary.offset_index(shard, *key), None);
+                    }
                 }
             }
         }

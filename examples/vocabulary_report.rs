@@ -6,10 +6,11 @@
 //!
 //! The report answers two questions the complexity document claims:
 //!
-//! * how many bytes the shared vocabulary plus per-shard markers take, against
-//!   the per-shard inline dictionary the same key sets would need;
+//! * how many bytes the shared vocabulary plus the per-shard offset columns take,
+//!   against the per-shard inline dictionary the same key sets would need;
 //! * what one changed document costs the next build, split into the shard it
-//!   touches and everything a rebuild has to publish anyway.
+//!   touches and the vocabulary a rebuild has to publish — and whether an edit
+//!   that adds postings but no gram publishes the vocabulary at all.
 //!
 //! `min`/`max` default to `3`/`8`, the sparse n-gram settings the earlier
 //! measurements used, so the numbers line up with them.
@@ -31,6 +32,8 @@ use flashgrep::{
 /// magic 8 + version 4 + flags 4 + key count 4 + shard index 4 + 64 buckets.
 const DICT_HEADER_LEN: u64 = 24 + 64 * 4;
 const DICT_ENTRY_LEN: u64 = 8 + 4;
+/// A shard of a sharded snapshot stores its own offsets and no keys.
+const DICT_EXTERNAL_ENTRY_LEN: u64 = 4;
 /// magic 8 + version 4 + key count 4 + shard count 4 + flags 4 + 64 buckets.
 const VOCAB_HEADER_LEN: u64 = 24 + 64 * 4;
 const VOCAB_KEY_LEN: u64 = 8;
@@ -62,9 +65,14 @@ fn main() {
     let planted = repo.join("zz_vocabulary_report_fresh_keys.rs");
     let fresh = "pub fn vocabulary_report_fresh_keys() -> [&'static str; 4] {
     [\"zzvfreshalpha\", \"zzvfreshbeta\", \"zzvfreshgamma\", \"zzvfreshdelta\"]\n}\n";
-    let fresh_report = measure_rebuild("fresh-keys", &config, &root, &planted, fresh);
+    let fresh_report = measure_document_change("fresh-keys", &config, &root, &planted, fresh);
     let _ = fs::remove_file(&planted);
     println!("{fresh_report}");
+
+    // An edit that adds postings but no gram: the same document with a longer run
+    // of one character. This is the case the offset column exists for.
+    let doc = existing_document(&repo);
+    println!("{}", measure_stretched_run(&config, &root, &doc));
 
     // A document whose tokens the shard already holds: the key set does not
     // move, so the vocabulary must be reused instead of republished.
@@ -87,16 +95,38 @@ fn main() {
     let edited = existing_document(&repo);
     let original = fs::read_to_string(&edited).expect("read the edited file");
     let doubled = format!("{original}\n{original}");
-    let repeated_report = measure_rebuild(
-        "repeated-text",
-        &same_keys_config,
-        &same_keys_root,
-        &edited,
-        &doubled,
-    );
+    let repeated_report =
+        measure_after_edit("repeated-text", &same_keys_config, &same_keys_root, || {
+            fs::write(&edited, &doubled).expect("write the changed document");
+        });
     fs::write(&edited, &original).expect("restore the edited file");
     let _ = fs::remove_dir_all(&storage_b);
     println!("{repeated_report}");
+}
+
+/// The probe line a stretched-run edit grows: a fixed prefix followed by a run of
+/// one character. Stretching the run adds postings without adding a gram, because
+/// every gram of a uniform run is already present in the shorter one.
+const STRETCHED_RUN_PREFIX: &str = "\n// flashgrep vocabulary probe\nconst PROBE: &str = \"";
+
+fn stretched_document(original: &str, run: usize) -> String {
+    format!("{original}{STRETCHED_RUN_PREFIX}{}\";\n", "a".repeat(run))
+}
+
+fn measure_stretched_run(config: &BuildConfig, root: &Path, doc: &Path) -> String {
+    let original = fs::read_to_string(doc).expect("read the edited file");
+    let workspace = open_workspace(config);
+    // The first build has to see the probe line, so growing the run later only
+    // moves postings.
+    fs::write(doc, stretched_document(&original, 40)).expect("plant the probe");
+    workspace
+        .ensure_base_snapshot()
+        .expect("build base snapshot");
+    let report = measure_after_edit("no-new-gram", config, root, || {
+        fs::write(doc, stretched_document(&original, 120)).expect("stretch the run");
+    });
+    fs::write(doc, &original).expect("restore the edited file");
+    report
 }
 
 /// Any document the index already holds, so an edit cannot invent a key.
@@ -189,15 +219,21 @@ fn read_layout(root: &Path) -> Layout {
         layout.postings_bytes += bytes("postings.bin");
         layout.docs_bytes += bytes("docs.bin");
         let header = fs::read(directory.join("term_dict.bin")).expect("dictionary header");
-        if u32::from_le_bytes(header[12..16].try_into().expect("flags")) == 1 {
-            // A shared shard stores only its marker; its keys live in the vocabulary.
-            layout.shard_keys += u64::from(u32::from_le_bytes(
-                header[16..20].try_into().expect("key count"),
-            ));
-        } else {
-            let keys = (dictionary - DICT_HEADER_LEN) / DICT_ENTRY_LEN;
-            layout.shard_keys += keys;
-        }
+        let key_count = u64::from(u32::from_le_bytes(
+            header[16..20].try_into().expect("key count"),
+        ));
+        assert_eq!(
+            dictionary,
+            if u32::from_le_bytes(header[12..16].try_into().expect("flags")) == 1 {
+                // A shared shard stores only its offset column.
+                DICT_HEADER_LEN + DICT_EXTERNAL_ENTRY_LEN * key_count
+            } else {
+                DICT_HEADER_LEN + DICT_ENTRY_LEN * key_count
+            },
+            "dictionary of {} has an unexpected size",
+            directory.display()
+        );
+        layout.shard_keys += key_count;
     }
     walk(root, &mut layout.total_bytes);
     layout.other_bytes = layout
@@ -224,7 +260,9 @@ fn report_layout(config: &BuildConfig, root: &Path) {
         layout.shards * DICT_HEADER_LEN + layout.shard_keys * DICT_ENTRY_LEN
     };
     let stored_dictionary = layout.vocabulary_bytes + layout.marker_bytes;
-    let predicated = predict_vocabulary_bytes(layout.shards, layout.global_keys, layout.shard_keys);
+    let predicated = predict_vocabulary_bytes(layout.shards, layout.global_keys)
+        + layout.shards * DICT_HEADER_LEN
+        + DICT_EXTERNAL_ENTRY_LEN * layout.shard_keys;
 
     println!("build_ms={build_ms}");
     println!("shards={}", layout.shards);
@@ -296,36 +334,46 @@ fn report_layout(config: &BuildConfig, root: &Path) {
     );
 }
 
-fn predict_vocabulary_bytes(shards: u64, global_keys: u64, shard_keys: u64) -> u64 {
+/// Lemma 9: the vocabulary holds the keys and the per-shard presence maps, the
+/// offset column stays in each shard's dictionary.
+fn predict_vocabulary_bytes(shards: u64, global_keys: u64) -> u64 {
     if global_keys == 0 {
         return 0;
     }
     let bitmap = (global_keys + 7) / 8;
     let rank = 4 * global_keys.div_ceil(VOCAB_RANK_BLOCK_BITS);
-    VOCAB_HEADER_LEN
-        + 4 * shards
-        + VOCAB_KEY_LEN * global_keys
-        + shards * bitmap
-        + shards * rank
-        + 4 * shard_keys
+    VOCAB_HEADER_LEN + 4 * shards + VOCAB_KEY_LEN * global_keys + shards * bitmap + shards * rank
 }
 
-fn measure_rebuild(
+fn measure_document_change(
     scenario: &str,
     config: &BuildConfig,
     root: &Path,
     path: &Path,
     contents: &str,
 ) -> String {
-    let workspace = open_workspace(config);
-    workspace
+    open_workspace(config)
         .ensure_base_snapshot()
         .expect("build base snapshot");
+    measure_after_edit(scenario, config, root, || {
+        fs::write(path, contents).expect("write the changed document");
+    })
+}
+
+/// Measures one rebuild: the index has to be current, `edit` changes the corpus,
+/// and the rebuild is timed and counted by inode change.
+fn measure_after_edit(
+    scenario: &str,
+    config: &BuildConfig,
+    root: &Path,
+    edit: impl FnOnce(),
+) -> String {
+    let workspace = open_workspace(config);
     let before_vocabulary = vocabulary_name(root);
     let before = inode_map(root);
     let before_bytes = walk_bytes(root);
 
-    fs::write(path, contents).expect("write the changed document");
+    edit();
     let started = Instant::now();
     workspace
         .ensure_base_snapshot()

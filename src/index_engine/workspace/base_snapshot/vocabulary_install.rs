@@ -4,9 +4,10 @@
 //! A shard build writes a self-contained dictionary, because that is the only
 //! shape an overlay or a merge output needs. This pass replaces it, before the
 //! manifest is published, so the shards stop duplicating the key table: the keys
-//! and every shard's slice live in `vocab-<hash>.bin`, which the manifest names.
-//! The pass is idempotent — a reused shard already holds the marker it would
-//! write — so a rebuild only ever adds the vocabulary file it needs.
+//! and every shard's presence bitmap live in `vocab-<hash>.bin`, which the manifest
+//! names, and each shard keeps only its own four-byte offsets. The pass is
+//! idempotent — a reused shard already holds the dictionary it would write — so a
+//! rebuild only ever adds the vocabulary file it needs.
 
 use super::*;
 
@@ -37,15 +38,15 @@ pub(super) fn install_base_snapshot_vocabulary(
         shard_entries.push(read_term_dict_entries(&path, previous_vocabulary)?);
     }
 
-    let key_counts = shard_entries.iter().map(Vec::len).collect::<Vec<_>>();
-    let image = VocabularyImage::new(shard_entries)?;
+    // The image holds the keys, presence bitmaps and ranks; each shard's offsets
+    // stay in its own dictionary, indexed by the rank the image returns.
+    let (image, shard_offsets) = VocabularyImage::new(&shard_entries)?;
     let artifact = image.write(index_root)?;
 
     for (shard_index, shard) in shards.iter_mut().enumerate() {
         let path = segments_dir.join(&shard.segment_id).join(TERM_DICT_FILE);
-        let key_count = key_counts[shard_index];
         let previous_bytes = fs::metadata(&path)?.len();
-        write_shard_dictionary_marker(&path, shard_index as u32, key_count)?;
+        write_shard_dictionary(&path, shard_index as u32, &shard_offsets[shard_index])?;
         let current_bytes = fs::metadata(&path)?.len();
         if previous_bytes != current_bytes {
             shard.size_bytes = shard
@@ -70,12 +71,12 @@ pub(super) fn install_base_snapshot_vocabulary(
     }))
 }
 
-/// Rewrite a shard's dictionary as the vocabulary marker, unless it already is
-/// one. The marker's bytes depend only on the shard, so a reused shard keeps the
-/// exact file its previous snapshot published and the publisher can hard-link it
-/// again instead of failing on a changed artifact.
-fn write_shard_dictionary_marker(path: &Path, shard_index: u32, key_count: usize) -> Result<()> {
-    let expected = term_dict_marker_bytes(shard_index, key_count)?;
+/// Rewrite a shard's dictionary with its offset column, unless the file already
+/// holds exactly those bytes. The bytes depend only on the shard's own documents,
+/// so a reused shard keeps the exact file its previous snapshot published and the
+/// publisher can hard-link it again instead of failing on a changed artifact.
+fn write_shard_dictionary(path: &Path, shard_index: u32, offsets: &[u32]) -> Result<()> {
+    let expected = external_term_dict_bytes(shard_index, offsets)?;
     if fs::metadata(path).map(|meta| meta.len()).ok() == Some(expected.len() as u64) {
         let existing = fs::read(path)?;
         if existing == expected {
@@ -86,7 +87,7 @@ fn write_shard_dictionary_marker(path: &Path, shard_index: u32, key_count: usize
     if path.exists() {
         fs::remove_file(path)?;
     }
-    write_term_dict_marker(path, shard_index, key_count)
+    write_external_term_dict(path, shard_index, offsets)
 }
 
 /// Drops the vocabularies the published snapshot no longer names. A build writes
@@ -221,11 +222,15 @@ mod tests {
             Some(left[1].1)
         );
 
-        // Shard order is what the marker records, so it has to be the shard id
+        // Shard order is what the dictionary records, so it has to be the shard id
         // order and not the order the build produced.
         assert_eq!(shards[0].shard_id, 0);
         let left_marker = fs::read(index_root.join("segments/seg-left/term_dict.bin")).unwrap();
-        assert_eq!(left_marker.len(), TERM_DICT_HEADER_LEN);
+        assert_eq!(
+            left_marker.len(),
+            TERM_DICT_HEADER_LEN + 4 * left.len(),
+            "a shard stores its own offset column and nothing else"
+        );
         assert_eq!(
             u32::from_le_bytes(left_marker[12..16].try_into().unwrap()),
             TERM_FLAG_EXTERNAL
