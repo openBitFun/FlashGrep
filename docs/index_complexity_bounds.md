@@ -439,11 +439,85 @@ one. And the cap binds above 32 MB, so a 59 MB repository still gets sixteen
 shards of 3.7 MB each and sees no change; raising the target or the cap is the
 next lever, and it is the same trade at a different scale.
 
-The duplication can also be removed outright instead of tuned: a shared key table
-costs `12 · K_global + 4 · Σ_j K_j` where the per-shard dictionary costs
-`12 · Σ_j K_j`, which on the 14.03 MB workspace is 3.34 MB against 6.06 MB at the
-same shard count. The format still stores a full dictionary per segment; the
-numbers above are what the derived count buys without changing it.
+The duplication can also be removed outright instead of tuned. That was built,
+measured and left out of the format on this branch; the next two subsections are
+the record, because the arithmetic says the idea is worth exactly one shard count
+and the publish path says it costs more than the bytes.
+
+### Shared key table: `(280 + 8 · K_global) + Σ_j (280 + 4 · K_global)`
+
+Deduplicating the vocabulary means the shards stop storing keys. In the v6
+dictionary each one stores a `u32` per *global* key instead — zero where the shard
+has no posting — and the keys themselves live once, in `<snapshot>/keys.bin`. So
+the dictionary becomes
+
+    dense = (280 + 8 · K_global) + Σ_j (280 + 4 · K_global)
+
+against the per-shard `Σ_j (272 + 12 · K_j)` of lemma 3. Writing `R = Σ_j K_j / K_global`
+for the duplication the shard count produces, the shared table is smaller iff
+`3 · R > S + 2`; at one shard it can only add a header, and at eight it needs a
+vocabulary duplicated more than 3.3 times. Measured, on the same three corpora,
+one build per layout, bytes read off disk and the index-only search path timed
+with the same five patterns and warmups on both sides:
+
+| corpus | `S` | `K_global` | `Σ_j K_j` | `R` | `term_dict` + `keys.bin` | index | index-only p50 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1.85 MB, 162 docs | 1 | 86,631 | 86,631 | 1.00 | 1,039,844 → 1,040,132 (+288) | 2,533,563 → 2,533,851 | 5.13 / 5.22 → 5.33 / 5.55 ms |
+| 2.46 MB, 214 docs | 2 | 191,068 | 246,503 | 1.29 | 2,958,580 → 3,057,928 (+3.4%) | 5,764,355 → 5,863,699 (+1.7%) | 6.94 / 7.27 → 6.93 / 6.42 ms |
+| 16.9 MB, 1288 docs | 8 | 86,631 | 534,895 | 6.17 | 6,420,916 → 3,467,760 (−46.0%) | 17,556,304 → 14,603,148 (−16.8%) | 33.8 / 41.9 → 42.1 / 39.7 ms |
+
+The 2-shard row is the realistic middle and it loses: `R = 1.29` sits just under
+the `(S + 2) / 3 = 1.33` threshold, so the per-shard column costs 542,532 bytes
+where the deduplicated keys save 443,480: `+99,052` before the second header,
+`+99,348` measured. Only a corpus that repeats most of its vocabulary across
+shards pays, and then it pays well — 8 copies of one source tree share 6.17 times,
+and the whole index drops 16.8%. The index column
+moves by exactly the dictionary delta, because postings and documents are byte
+identical: sharding duplicates keys, not postings.
+
+The query path does not move. A probe is one bisection of one table: `log2 86,631
+≈ 16.4` comparisons against the `log2 66,862 ≈ 16.0` of the shard's own table at
+eight shards, with the same two-level bucket-then-key shape and one offset column
+read instead of one key comparison. The measured medians stay inside the
+run-to-run spread of a single layout. What does move is the rebuild cost, in the
+next subsection.
+
+### Why it is not in the format: the vocabulary is not content addressed
+
+`term_dict.bin` is a published artifact. A segment directory is hard-linked into
+the next snapshot, and the publisher refuses to replace a file whose bytes changed
+(`immutable base snapshot artifact collision`,
+[`build_flow.rs:549`](../src/index_engine/workspace/base_snapshot/build_flow.rs#L549)).
+A shared key table breaks that: a shard's column is a function of `K_global`, so
+one new gram anywhere in the corpus changes the dictionary of *every* shard,
+including shards whose documents did not change. Measured on the 16.9 MB corpus,
+adding a single file rewrote `keys.bin` and all eight columns, 3.47 MB of
+dictionary where a per-shard layout rebuilds one 0.80 MB dictionary, and the seven
+untouched shards then collided at publish time instead of being reused — the guard
+firing on a real violation, not a fixture.
+
+Replacing the files in place instead of colliding is worse. `keys.bin` is read by
+whatever manifest is current, so a reader that opens the index between replacing
+the vocabulary and installing the manifest pairs the old columns with the new key
+table and returns the wrong postings. That window is exactly what the manifest
+switch exists to close, so a shared vocabulary has to be either content addressed
+(`keys-<hash>.bin`, named by the manifest) or folded into the segment id — a change
+to the publish path, not to the writer.
+
+### What the same bytes buy with a sparse column
+
+Storing a `K_global`-bit presence map per shard plus its rank structure
+(`0.125 · K_global + 0.1875 · K_global`) and the shard's own `4 · K_j` offsets
+prices as
+
+    sparse = (280 + 8 · K_global) + Σ_j (280 + 0.3125 · K_global + 4 · K_j)
+
+which on the measured `K_global` and `Σ_j K_j` of the table above is 2.63 MB
+against 2.96 MB (−11%) at two shards, 3.05 MB against 6.42 MB (−52%) at eight,
+and 1.07 MB against 1.04 MB (+2.6%) at one, where there is nothing to
+deduplicate. It is the only form of the idea that is smaller at every shard count
+above one, and it inherits the publication constraint unchanged, so it is worth
+building only together with the vocabulary naming above.
 
 ## What this note does not prove
 
