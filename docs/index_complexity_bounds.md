@@ -467,7 +467,9 @@ Reading the table:
 ## What the shard count costs, and the count the build chooses
 
 Sharding is the one place where a workspace departs from a global dictionary, so
-it is worth pricing exactly. Two files grow with the shard count and one does not:
+it is worth pricing exactly. Two files grow with the shard count and one does not —
+this is the per-shard layout, which the shared vocabulary at the end of this section
+then removes the first bullet of:
 
 - the term dictionary is rebuilt *per shard*, so a term present in `k` shards is
   paid for `k` times: `Σ_j K_j ≤ S · K_global`;
