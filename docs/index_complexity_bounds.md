@@ -766,6 +766,57 @@ one that gains three grams at eight shards rewrites three blocks and the directo
 `a_document_edit_that_keeps_the_key_set_reuses_the_vocabulary` and
 `one_new_key_rewrites_exactly_one_block` pin the rows.
 
+### Which entry point pays for the open, and which does not
+
+Lemma 6 counts the work a query does once it holds a reader. The entry point decides
+whether it holds one at all, and whether it also pays to make the index consistent with
+the worktree. The three shipped paths differ by exactly that:
+
+- `SearchEngine::search_with_filter` builds a `WorkspaceIndex` and, per call, opens a
+  committed reader, diffs the worktree against the snapshot, materializes the overlay
+  segments the diff implies, and then searches. One snapshot open per search, not two:
+  the existence check reads the manifest instead of opening the snapshot a second time.
+- The daemon keeps a repo runtime whose base reader is created when a publication lands
+  (`open_base_snapshot_reader` caches it, publishing clears it) and whose overlay is
+  materialized by the dirty-catalog probe, so a warm query opens nothing and diffs
+  nothing.
+- The MCP bridge is the daemon path: it forwards `search` to a running daemon, and calls
+  `open_repo` per tool call, which is a repo-runtime lookup rather than a snapshot open.
+
+Counting the opens directly confirms the split. An env-gated counter on
+`IndexReaderFactory::{open_persisted_current, open_committed}`,
+`WorkspaceBaseSnapshotIndex::open_read_only` and `Vocabulary::open`, driving the 2.46 MB
+corpus through 216 timed `search` requests plus ten `open_repo` requests, records exactly
+one `open_persisted_current`, one `open_read_only` and one `Vocabulary::open` for the
+whole run — all of them during bootstrap — and 231 `attach_manifest` calls, one per
+request plus the bootstrap ones, each of which finds the vocabulary in the reader's
+cache rather than opening it. There is no second snapshot open left to remove on that
+path.
+
+Splitting an in-process query into its phases shows where its time actually goes, on the
+same corpora in the state the daemon left them (dirty catalog, so the diff scans), means
+over 20 samples of `postings_offset`, index-only:
+
+| corpus | in-process total | worktree diff | overlay build | base search | dirty search + merge | daemon `search` p50 (p90) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1.85 MB, one shard | 7.65 ms | 5.02 ms | 1.83 ms | 0.18 ms | 0.04 ms | 0.20 (0.39) ms |
+| 2.46 MB, two shards | 9.73 ms | 6.44 ms | 2.08 ms | 0.28 ms | 0.04 ms | 0.22 (0.37) ms |
+| 16.9 MB, eight shards | 44.59 ms | 39.46 ms | 2.18 ms | 0.60 ms | 0.05 ms | 0.40 (0.88) ms |
+
+The base search column is the same work lemma 6 counts, and it lands within a factor of
+two of the daemon's whole request on every corpus: eight shards cost `0.60 ms` here
+against `0.40 ms` over a socket. What the in-process entry point adds is not the query
+and not the open — it is the consistency work: a worktree diff plus an overlay build,
+`6.9 / 8.5 / 41.6 ms`, which the daemon runs out of band in its dirty-catalog probe and
+pays once per publication instead of once per query. The same path's cold open, for
+reference, is `7.2 / 26.4 / 41.1 ms`.
+
+The lesson for the bounds is that lemma 6's operation count is not where the entry
+points diverge: a query that re-derives worktree consistency per call costs what the
+diff costs, and no layout choice moves that term. `examples/daemon_search_report`
+reproduces the daemon column, `examples/workspace_phase_report` the phase split, and
+`examples/vocabulary_report` the index-only medians the table above cross-checks.
+
 ## What this note does not prove
 
 - No wall-clock bound is claimed or tested, only operation counts and procedures.
