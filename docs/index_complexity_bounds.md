@@ -693,13 +693,13 @@ the `log2(K_j/64) ≈ 11.7` of the shard's own table — then one bit test, one 
 `u32` read from the shard's own column. Measured medians over repeated runs, same
 corpus, same patterns:
 
-| corpus | index-only p50, v5 | index-only p50, v7 | index-only p50, v8 |
-| --- | ---: | ---: | ---: |
-| 1.85 MB (one shard, identical probe in all three layouts) | 4.31 / 4.23 / 4.14 ms | 4.15 / 4.17 / 3.89 ms | 4.19 / 4.11 ms |
-| 2.46 MB | 5.52 / 5.75 / 5.50 ms | 5.83 / 5.70 ms | 5.72 / 5.84 / 5.66 ms |
-| 16.9 MB | 31.73 / 31.55 ms | 31.71 / 31.51 ms | 31.62 / 31.46 ms |
+| corpus | index-only p50, v5 | index-only p50, v7 | index-only p50, v8 | index-only p50, v8 with one snapshot open |
+| --- | ---: | ---: | ---: | ---: |
+| 1.85 MB (one shard, identical probe in every layout) | 4.31 / 4.23 / 4.14 ms | 4.15 / 4.17 / 3.89 ms | 4.19 / 4.11 ms | 3.78 / 3.95 / 3.74 ms |
+| 2.46 MB | 5.52 / 5.75 / 5.50 ms | 5.83 / 5.70 ms | 5.72 / 5.84 / 5.66 ms | 5.42 / 5.47 / 5.50 ms |
+| 16.9 MB | 31.73 / 31.55 ms | 31.71 / 31.51 ms | 31.62 / 31.46 ms | 30.31 / 30.47 / 30.49 ms |
 
-The single-shard row runs the same code in all three layouts, so its spread is the noise
+The single-shard row runs the same code in every layout, so its spread is the noise
 floor: ±5%. The other two rows move inside it, which is why no dictionary-probe cost
 is claimed beyond lemma 6's operation counts.
 
@@ -712,11 +712,21 @@ keeps `Vocabulary::open` out of the per-query path at all. A block that is not p
 is never opened, and one that is probed is length-checked against the directory on that
 first map.
 
+The last column is the same format with one fewer snapshot open per search. A search
+used to open the snapshot twice: once in `SearchEngine::search_with_filter`, only to
+learn whether an index existed at all, and once inside the search itself. That check now
+reads the manifest, which is where the search starts anyway, so a search opens the
+snapshot once. The A/B is the two columns side by side: stashing the change and
+re-running the same corpora in the same session gives `5.82 / 5.69 ms` at two shards and
+`31.59 / 31.58 ms` at eight, i.e. the `4-5%` in the table is the redundant open and not
+machine drift. Nothing about the layout moves, which is why the rebuild rows below are
+byte-identical before and after.
+
 The rebuild is where the split shows. Lemma 9's corollary makes each block a function of
 the keys it holds, so an edit that adds postings but no gram keeps the directory and
 every block, and a shard's column is a quarter of what a self-contained dictionary
-costs. Measured on
-the same corpora, one changed document, bytes counted by inode change:
+costs. Measured on the same corpora, one changed document, bytes counted by inode
+change:
 
 | corpus | what the edit adds | rewritten, v5 | rewritten, v7 | rewritten, v8 | blocks rewritten, v8 | of which vocabulary, v8 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |

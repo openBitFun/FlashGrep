@@ -220,19 +220,26 @@ impl SearchEngine {
         filter: Option<&PathFilter>,
         policy: SearchPolicy,
     ) -> Result<SearchResponse> {
-        match self.open_base_snapshot_reader() {
-            Ok(_) => Ok(SearchResponse {
-                backend: SearchBackend::Index,
-                results: WorkspaceIndex::open(WorkspaceIndexOptions {
-                    build_config: self.build_config.clone(),
-                })?
-                .search_with_filter(config, filter)?,
-            }),
-            Err(AppError::Io(error)) if error.kind() == ErrorKind::NotFound => {
-                self.search_without_index(config, filter, policy)
-            }
-            Err(error) => Err(error),
+        if !self.base_snapshot_is_committed()? {
+            return self.search_without_index(config, filter, policy);
         }
+        Ok(SearchResponse {
+            backend: SearchBackend::Index,
+            results: WorkspaceIndex::open(WorkspaceIndexOptions {
+                build_config: self.build_config.clone(),
+            })?
+            .search_with_filter(config, filter)?,
+        })
+    }
+
+    /// Whether the workspace has a base snapshot a search can be answered from.
+    ///
+    /// This reads the manifest, not the snapshot: the search opens the reader itself,
+    /// so opening it here as well only doubled the cost of the check. A manifest that
+    /// names no base snapshot means there is no index to read, which the caller turns
+    /// into a policy decision rather than an error.
+    fn base_snapshot_is_committed(&self) -> Result<bool> {
+        Ok(WorkspaceBaseSnapshotIndex::read_snapshot_metadata(&self.build_config)?.is_some())
     }
 
     fn search_without_index(
@@ -334,6 +341,7 @@ mod tests {
     use crate::{
         config::{BuildConfig, CorpusMode, QueryConfig, TokenizerMode},
         search::SearchMode,
+        AppError,
     };
 
     use super::{SearchBackend, SearchEngine, SearchPolicy};
@@ -593,6 +601,45 @@ mod tests {
         assert_eq!(line_matches.len(), 130);
 
         assert!(line_matches.iter().all(|matched| matched.line_number == 2));
+    }
+
+    #[test]
+    fn a_workspace_without_a_committed_snapshot_defers_to_the_policy() {
+        let temp = tempdir().expect("temp dir should succeed");
+        let repo_path = temp.path().join("repo");
+        fs::create_dir_all(&repo_path).expect("repo dir should succeed");
+        fs::write(
+            repo_path.join("main.rs"),
+            "const NAME: &str = \"NEEDLE_IN_SCAN\";\n",
+        )
+        .expect("write should succeed");
+        let build_config = BuildConfig {
+            git_mode: Default::default(),
+            repo_path: repo_path.clone(),
+            storage_root: repo_path.join(".flashgrep-index-engine"),
+            tokenizer: TokenizerMode::Trigram,
+            corpus_mode: CorpusMode::RespectIgnore,
+            include_hidden: false,
+            max_file_size: 1024 * 1024,
+            min_sparse_len: 3,
+            max_sparse_len: 32,
+        };
+        let engine = SearchEngine::new(build_config);
+        let query = line_match_fixed_query("NEEDLE_IN_SCAN");
+
+        let refused = engine
+            .search(&query, SearchPolicy::IndexOnly)
+            .expect_err("IndexOnly must not answer from a scan");
+        assert!(
+            matches!(refused, AppError::InvalidIndex(_)),
+            "unexpected error: {refused:?}"
+        );
+
+        let scanned = engine
+            .search(&query, SearchPolicy::FallbackToScan)
+            .expect("FallbackToScan should scan");
+        assert_eq!(scanned.backend, SearchBackend::Scan);
+        assert_eq!(scanned.results.matched_lines, 1);
     }
 
     #[test]
