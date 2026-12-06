@@ -536,7 +536,6 @@ mod tests {
 
     #[test]
     fn the_vocabulary_is_a_function_of_the_key_sets_alone() {
-        let temp = tempfile::tempdir().unwrap();
         // Two builds of the same keys with shifted postings: the offsets live in
         // the shard, so the vocabulary has to come out byte identical.
         let (first, first_offsets) =

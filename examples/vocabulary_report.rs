@@ -184,7 +184,7 @@ fn read_layout(root: &Path) -> Layout {
         .collect::<Vec<_>>();
     let vocabulary_bytes = vocabularies
         .iter()
-        .map(|path| fs::metadata(path).map(|meta| meta.len()).unwrap_or(0))
+        .map(|path| fs::metadata(path).map_or(0, |meta| meta.len()))
         .sum::<u64>();
     let global_keys = vocabularies.first().map_or(0, |path| {
         let header = fs::read(path).expect("vocabulary header");
@@ -205,11 +205,7 @@ fn read_layout(root: &Path) -> Layout {
         total_bytes: 0,
     };
     for directory in segment_directories(root) {
-        let bytes = |name: &str| {
-            fs::metadata(directory.join(name))
-                .map(|meta| meta.len())
-                .unwrap_or(0)
-        };
+        let bytes = |name: &str| fs::metadata(directory.join(name)).map_or(0, |meta| meta.len());
         let dictionary = bytes("term_dict.bin");
         if dictionary == 0 {
             continue;
@@ -340,7 +336,7 @@ fn predict_vocabulary_bytes(shards: u64, global_keys: u64) -> u64 {
     if global_keys == 0 {
         return 0;
     }
-    let bitmap = (global_keys + 7) / 8;
+    let bitmap = global_keys.div_ceil(8);
     let rank = 4 * global_keys.div_ceil(VOCAB_RANK_BLOCK_BITS);
     VOCAB_HEADER_LEN + 4 * shards + VOCAB_KEY_LEN * global_keys + shards * bitmap + shards * rank
 }

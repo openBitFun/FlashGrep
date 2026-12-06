@@ -115,10 +115,11 @@ pub(super) fn remove_unreferenced_vocabularies(
 mod tests {
     use super::*;
     use crate::index_engine::manifest::SegmentRef;
-    use crate::index_engine::segment::{
-        write_term_dict_file, TermDictionary, TERM_DICT_HEADER_LEN, TERM_FLAG_EXTERNAL,
-    };
+    use crate::index_engine::segment::{write_term_dict_file, TermDictionary};
+    #[cfg(unix)]
+    use crate::index_engine::segment::{TERM_DICT_HEADER_LEN, TERM_FLAG_EXTERNAL};
     use std::collections::HashMap;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
     fn segment_ref(id: &str) -> SegmentRef {

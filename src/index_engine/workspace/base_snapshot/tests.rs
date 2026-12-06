@@ -18,8 +18,10 @@ use crate::files::{scan_paths, ScanOptions};
 use crate::index_engine::manifest::{FileManifestStore, ManifestSource, ManifestStore};
 use crate::index_engine::segment::{
     read_postings_file, read_term_dict_file, FileSegmentDocTable, PostingsStreamWriter,
-    SegmentDocSourceKind, TermDictStreamWriter, TERM_DICT_HEADER_LEN, TERM_FLAG_EXTERNAL,
+    SegmentDocSourceKind, TermDictStreamWriter,
 };
+#[cfg(unix)]
+use crate::index_engine::segment::{TERM_DICT_HEADER_LEN, TERM_FLAG_EXTERNAL};
 
 /// A dictionary entry is a fixed 8-byte term plus its 4-byte postings offset.
 const TERM_DICT_ENTRY_LEN: usize = 12;
@@ -1214,14 +1216,14 @@ fn a_document_edit_that_keeps_the_key_set_reuses_the_vocabulary() {
         .find(|segment_id| shard_of_segment(segment_id) == untouched_shard)
         .expect("the untouched shard has a segment");
     let untouched_dir = index_root.join("segments").join(&untouched_segment);
-    let untouched_inodes = (["postings.bin", "docs.bin", "term_dict.bin"].map(|name| {
+    let untouched_inodes = ["postings.bin", "docs.bin", "term_dict.bin"].map(|name| {
         (
             name,
             std::fs::metadata(untouched_dir.join(name))
                 .expect("reused shard file")
                 .ino(),
         )
-    }));
+    });
 
     // Stretching the uniform run adds postings but no gram: the shard's key set
     // does not move, so the level above the shards must not move either.
