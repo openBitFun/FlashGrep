@@ -606,9 +606,15 @@ fn read_u64(cursor: &mut Cursor<&[u8]>) -> Result<u64> {
     Ok(u64::from_le_bytes(bytes))
 }
 
+/// The bucket a key is filed under, mixed so that neighbouring keys do not share
+/// one. The vocabulary uses the same mix for its sub-blocks, so it reads the mixed
+/// value once instead of recomputing it.
+pub(crate) fn key_bucket_mix(key: u64) -> u64 {
+    key ^ (key >> 33) ^ (key >> 17)
+}
+
 pub(crate) fn term_dict_bucket_id(key: u64) -> usize {
-    let mixed = key ^ (key >> 33) ^ (key >> 17);
-    (mixed as usize) % TERM_DICT_BUCKET_COUNT
+    (key_bucket_mix(key) as usize) % TERM_DICT_BUCKET_COUNT
 }
 
 fn posting_key_buckets<V>(posting_lists: &HashMap<u64, V>) -> Vec<Vec<u64>> {

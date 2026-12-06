@@ -34,8 +34,14 @@ const DICT_HEADER_LEN: u64 = 24 + 64 * 4;
 const DICT_ENTRY_LEN: u64 = 8 + 4;
 /// A shard of a sharded snapshot stores its own offsets and no keys.
 const DICT_EXTERNAL_ENTRY_LEN: u64 = 4;
-/// magic 8 + version 4 + key count 4 + shard count 4 + flags 4 + 64 buckets.
-const VOCAB_HEADER_LEN: u64 = 24 + 64 * 4;
+/// magic 8 + version 4 + sub-blocks 4 + key count 4 + shard count 4 + block count 4.
+const VOCAB_DIR_HEADER_LEN: u64 = 28;
+/// block slot + key count + digest.
+const VOCAB_DIR_ENTRY_LEN: u64 = 20;
+/// magic 8 + version 4 + slot 4 + key count 4 + shard count 4.
+const VOCAB_BLOCK_HEADER_LEN: u64 = 24;
+const VOCAB_FILE_PREFIX: &str = "vocab-";
+const VOCAB_DIR_PREFIX: &str = "vocabdir-";
 const VOCAB_KEY_LEN: u64 = 8;
 /// One absolute rank per 512 bitmap bits.
 const VOCAB_RANK_BLOCK_BITS: u64 = 512;
@@ -166,6 +172,12 @@ struct Layout {
     global_keys: u64,
     shard_keys: u64,
     vocabulary_bytes: u64,
+    directory_bytes: u64,
+    block_bytes: u64,
+    blocks: u64,
+    sub_blocks: u64,
+    /// Per block, the key count the directory lists.
+    block_key_counts: Vec<u64>,
     marker_bytes: u64,
     postings_bytes: u64,
     docs_bytes: u64,
@@ -174,30 +186,70 @@ struct Layout {
 }
 
 fn read_layout(root: &Path) -> Layout {
-    let vocabularies = directory_files(root)
-        .into_iter()
+    let files = directory_files(root);
+    let vocabulary_bytes = files
+        .iter()
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("vocab-"))
+                .is_some_and(|name| {
+                    name.starts_with(VOCAB_FILE_PREFIX) || name.starts_with(VOCAB_DIR_PREFIX)
+                })
         })
-        .collect::<Vec<_>>();
-    let vocabulary_bytes = vocabularies
-        .iter()
         .map(|path| fs::metadata(path).map_or(0, |meta| meta.len()))
         .sum::<u64>();
-    let global_keys = vocabularies.first().map_or(0, |path| {
-        let header = fs::read(path).expect("vocabulary header");
-        u64::from(u32::from_le_bytes(
-            header[12..16].try_into().expect("key count"),
-        ))
-    });
+    let directory = files
+        .iter()
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(VOCAB_DIR_PREFIX))
+        })
+        .map(|path| fs::read(path).expect("vocabulary directory"));
+
+    let (global_keys, sub_blocks, blocks, block_key_counts, directory_bytes) = match &directory {
+        None => (0, 0, 0, Vec::new(), 0),
+        Some(bytes) => {
+            let u32_at = |offset: usize| {
+                u64::from(u32::from_le_bytes(
+                    bytes[offset..offset + 4].try_into().expect("field"),
+                ))
+            };
+            let sub_blocks = u32_at(12);
+            let global_keys = u32_at(16);
+            let shards = u32_at(20);
+            let blocks = u32_at(24);
+            let entries = VOCAB_DIR_HEADER_LEN + 4 * shards;
+            let stride = VOCAB_DIR_ENTRY_LEN + 4 * shards;
+            let block_key_counts = (0..blocks)
+                .map(|block| u32_at((entries + stride * block + 4) as usize))
+                .collect::<Vec<_>>();
+            let expected = entries + stride * blocks;
+            assert_eq!(
+                bytes.len() as u64,
+                expected,
+                "the vocabulary directory has an unexpected size"
+            );
+            (
+                global_keys,
+                sub_blocks,
+                blocks,
+                block_key_counts,
+                bytes.len() as u64,
+            )
+        }
+    };
 
     let mut layout = Layout {
         shards: 0,
         global_keys,
         shard_keys: 0,
         vocabulary_bytes,
+        directory_bytes,
+        block_bytes: vocabulary_bytes.saturating_sub(directory_bytes),
+        blocks,
+        sub_blocks,
+        block_key_counts,
         marker_bytes: 0,
         postings_bytes: 0,
         docs_bytes: 0,
@@ -256,7 +308,7 @@ fn report_layout(config: &BuildConfig, root: &Path) {
         layout.shards * DICT_HEADER_LEN + layout.shard_keys * DICT_ENTRY_LEN
     };
     let stored_dictionary = layout.vocabulary_bytes + layout.marker_bytes;
-    let predicated = predict_vocabulary_bytes(layout.shards, layout.global_keys)
+    let predicated = predict_vocabulary_bytes(&layout)
         + layout.shards * DICT_HEADER_LEN
         + DICT_EXTERNAL_ENTRY_LEN * layout.shard_keys;
 
@@ -265,6 +317,10 @@ fn report_layout(config: &BuildConfig, root: &Path) {
     println!("global_keys={}", layout.global_keys);
     println!("shard_own_keys={}", layout.shard_keys);
     println!("vocabulary_bytes={}", layout.vocabulary_bytes);
+    println!("vocabulary_directory_bytes={}", layout.directory_bytes);
+    println!("vocabulary_block_bytes={}", layout.block_bytes);
+    println!("vocabulary_blocks={}", layout.blocks);
+    println!("vocabulary_sub_blocks={}", layout.sub_blocks);
     println!("marker_bytes={}", layout.marker_bytes);
     println!("stored_dictionary_bytes={stored_dictionary}");
     println!("inline_dictionary_bytes={inline_bytes}");
@@ -283,8 +339,23 @@ fn report_layout(config: &BuildConfig, root: &Path) {
     println!("total_bytes={}", layout.total_bytes);
 
     // Index-only queries: planning probes the term dictionary, so a vocabulary
-    // probe that is slower than a bisection would show up here.
+    // probe that is slower than a bisection would show up here. The first search
+    // also pays for opening the reader, which maps one file per block.
     let engine = SearchEngine::new(config.clone());
+    let cold = QueryConfig {
+        regex_pattern: "postings_offset".to_owned(),
+        patterns: vec!["postings_offset".to_owned()],
+        search_mode: SearchMode::CountOnly,
+        ..QueryConfig::default()
+    };
+    let started = Instant::now();
+    engine
+        .search(&cold, SearchPolicy::IndexOnly)
+        .expect("cold search");
+    println!(
+        "cold_open_search_ms={:.3}",
+        started.elapsed().as_secs_f64() * 1e3
+    );
     let patterns = [
         "ensure_base_snapshot",
         "segment_publish_fingerprint",
@@ -330,15 +401,28 @@ fn report_layout(config: &BuildConfig, root: &Path) {
     );
 }
 
-/// Lemma 9: the vocabulary holds the keys and the per-shard presence maps, the
-/// offset column stays in each shard's dictionary.
-fn predict_vocabulary_bytes(shards: u64, global_keys: u64) -> u64 {
-    if global_keys == 0 {
+/// Lemma 9: the directory, plus one block per key sub-range. A block holds only
+/// its own keys, so the identity is exact once the directory says how many keys
+/// each block holds.
+fn predict_vocabulary_bytes(layout: &Layout) -> u64 {
+    if layout.global_keys == 0 {
         return 0;
     }
-    let bitmap = global_keys.div_ceil(8);
-    let rank = 4 * global_keys.div_ceil(VOCAB_RANK_BLOCK_BITS);
-    VOCAB_HEADER_LEN + 4 * shards + VOCAB_KEY_LEN * global_keys + shards * bitmap + shards * rank
+    let directory = VOCAB_DIR_HEADER_LEN
+        + 4 * layout.shards
+        + layout.blocks * (VOCAB_DIR_ENTRY_LEN + 4 * layout.shards);
+    let blocks = layout
+        .block_key_counts
+        .iter()
+        .map(|key_count| {
+            let key_count = *key_count;
+            VOCAB_BLOCK_HEADER_LEN
+                + VOCAB_KEY_LEN * key_count
+                + layout.shards
+                    * (key_count.div_ceil(8) + 4 * key_count.div_ceil(VOCAB_RANK_BLOCK_BITS))
+        })
+        .sum::<u64>();
+    directory + blocks
 }
 
 fn measure_document_change(
@@ -366,6 +450,9 @@ fn measure_after_edit(
 ) -> String {
     let workspace = open_workspace(config);
     let before_vocabulary = vocabulary_name(root);
+    let before_keys = before_vocabulary
+        .as_ref()
+        .and_then(|name| vocabulary_key_count(&root.join(name)));
     let before = inode_map(root);
     let before_bytes = walk_bytes(root);
 
@@ -376,11 +463,15 @@ fn measure_after_edit(
         .expect("rebuild base snapshot");
     let rebuild_ms = started.elapsed().as_millis();
     let after_vocabulary = vocabulary_name(root);
+    let after_keys = after_vocabulary
+        .as_ref()
+        .and_then(|name| vocabulary_key_count(&root.join(name)));
     let after = inode_map(root);
 
     let mut rewritten = 0u64;
     let mut by_name: HashMap<String, u64> = HashMap::new();
     let mut rewritten_files = 0u64;
+    let mut blocks_rewritten = 0u64;
     for (path, (inode, len)) in &after {
         let reused = before
             .get(path)
@@ -390,8 +481,16 @@ fn measure_after_edit(
         }
         rewritten += len;
         rewritten_files += 1;
-        *by_name.entry(file_label(path)).or_default() += len;
+        let label = file_label(path);
+        if label == VOCAB_FILE_PREFIX {
+            blocks_rewritten += 1;
+        }
+        *by_name.entry(label).or_default() += len;
     }
+    let blocks_total = after
+        .keys()
+        .filter(|path| file_label(path) == VOCAB_FILE_PREFIX)
+        .count() as u64;
     let after_bytes = walk_bytes(root);
     let mut names = by_name.into_iter().collect::<Vec<_>>();
     names.sort();
@@ -402,8 +501,12 @@ fn measure_after_edit(
     };
     format!(
         "rebuild scenario={scenario} rebuild_ms={rebuild_ms} vocabulary={vocabulary_state} \
+         vocabulary_keys_before={} vocabulary_keys_after={} \
+         blocks_rewritten={blocks_rewritten} blocks_total={blocks_total} \
          rewritten_bytes={rewritten} rewritten_files={rewritten_files} \
-         index_bytes_before={before_bytes} index_bytes_after={after_bytes} breakdown={names:?}"
+         index_bytes_before={before_bytes} index_bytes_after={after_bytes} breakdown={names:?}",
+        before_keys.unwrap_or(0),
+        after_keys.unwrap_or(0)
     )
 }
 
@@ -412,11 +515,20 @@ fn file_label(path: &Path) -> String {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("unknown");
-    if name.starts_with("vocab-") {
-        "vocab".to_owned()
+    if name.starts_with(VOCAB_DIR_PREFIX) {
+        "vocab-directory".to_owned()
+    } else if name.starts_with(VOCAB_FILE_PREFIX) {
+        VOCAB_FILE_PREFIX.to_owned()
     } else {
         name.to_owned()
     }
+}
+
+/// The key count a vocabulary directory declares for itself.
+fn vocabulary_key_count(path: &Path) -> Option<u64> {
+    let bytes = fs::read(path).ok()?;
+    let declared = u32::from_le_bytes(bytes.get(16..20)?.try_into().ok()?);
+    Some(u64::from(declared))
 }
 
 fn vocabulary_name(root: &Path) -> Option<String> {
@@ -424,7 +536,7 @@ fn vocabulary_name(root: &Path) -> Option<String> {
         .into_iter()
         .filter_map(|path| {
             let name = path.file_name()?.to_str()?.to_owned();
-            name.starts_with("vocab-").then_some(name)
+            name.starts_with(VOCAB_DIR_PREFIX).then_some(name)
         })
         .next()
 }

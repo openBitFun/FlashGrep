@@ -17,8 +17,8 @@ use crate::config::{BuildConfig, CorpusMode, TokenizerMode};
 use crate::files::{scan_paths, ScanOptions};
 use crate::index_engine::manifest::{FileManifestStore, ManifestSource, ManifestStore};
 use crate::index_engine::segment::{
-    read_postings_file, read_term_dict_file, FileSegmentDocTable, PostingsStreamWriter,
-    SegmentDocSourceKind, TermDictStreamWriter,
+    read_postings_file, read_term_dict_file, vocabulary_directory_blocks, FileSegmentDocTable,
+    PostingsStreamWriter, SegmentDocSourceKind, TermDictStreamWriter,
 };
 #[cfg(unix)]
 use crate::index_engine::segment::{TERM_DICT_HEADER_LEN, TERM_FLAG_EXTERNAL};
@@ -924,19 +924,32 @@ fn sharded_base_snapshot_shares_one_vocabulary_across_its_shards() {
         "the manifest has to name a vocabulary that is on disk"
     );
 
-    let vocabularies = std::fs::read_dir(&index_root)
+    // One directory per snapshot, and the only block files on disk are the ones it
+    // names: the shards share blocks rather than each carrying a key table.
+    let (mut blocks, directories) = std::fs::read_dir(&index_root)
         .expect("index root")
         .filter_map(std::result::Result::ok)
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with("vocab-"))
-        })
-        .count();
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .fold((Vec::new(), 0), |(mut blocks, directories), name| {
+            if name.starts_with("vocabdir-") {
+                (blocks, directories + 1)
+            } else if name.starts_with("vocab-") {
+                blocks.push(name);
+                (blocks, directories)
+            } else {
+                (blocks, directories)
+            }
+        });
+    assert_eq!(directories, 1, "one vocabulary directory per snapshot");
+    let mut listed = vocabulary_directory_blocks(
+        &std::fs::read(index_root.join(&reference.file)).expect("vocabulary directory"),
+    )
+    .expect("directory blocks");
+    blocks.sort_unstable();
+    listed.sort_unstable();
     assert_eq!(
-        vocabularies, 1,
-        "one vocabulary per snapshot, not one per shard"
+        blocks, listed,
+        "the directory names every block, and no block belongs to one shard"
     );
 
     let mut shard_indices = Vec::new();

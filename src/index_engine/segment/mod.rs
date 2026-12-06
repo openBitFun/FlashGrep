@@ -27,13 +27,16 @@ pub(crate) use reader::{SegmentReaderHandle, SegmentVerifySource};
 pub(crate) use term_dict::read_term_dict_file;
 pub(crate) use term_dict::{
     build_posting_lists, collect_document_posting_terms, collect_document_posting_terms_from_text,
-    collect_query_posting_terms, external_term_dict_bytes, ordered_posting_keys,
-    read_term_dict_entries, term_dict_bucket_id, write_external_term_dict, write_term_dict_file,
-    TermDictEntry, TermDictStreamWriter, TermDictionary,
+    collect_query_posting_terms, external_term_dict_bytes, key_bucket_mix, ordered_posting_keys,
+    read_term_dict_entries, write_external_term_dict, write_term_dict_file, TermDictEntry,
+    TermDictStreamWriter, TermDictionary,
 };
 #[cfg(test)]
 pub(crate) use term_dict::{TERM_DICT_HEADER_LEN, TERM_FLAG_EXTERNAL};
-pub(crate) use vocabulary::{Vocabulary, VocabularyImage, VOCAB_FILE_PREFIX};
+pub(crate) use vocabulary::{
+    vocabulary_directory_blocks, Vocabulary, VocabularyImage, VOCAB_DIRECTORY_PREFIX,
+    VOCAB_FILE_PREFIX,
+};
 pub(crate) use writer::{FileSegmentStore, MemorySegmentStore, SegmentStore, TERM_DICT_FILE};
 
 mod staged;

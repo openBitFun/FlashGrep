@@ -40,11 +40,11 @@ use crate::{
         reader::{state::SharedSnapshotState, IndexReaderFactory, IndexSnapshotReader},
         segment::{
             collect_document_posting_terms_from_text, external_term_dict_bytes,
-            read_term_dict_entries, write_external_term_dict, write_path_offsets_file,
-            write_segment_meta, write_source_bytes, FileSegmentStore, PostingsStreamWriter,
-            SegmentDocSourceKind, SegmentMeta, TermDictStreamWriter, Vocabulary, VocabularyImage,
-            DOCS_FILE, PATH_MAP_FILE, PATH_OFFSETS_FILE, SEGMENT_META_FILE, TERM_DICT_FILE,
-            VOCAB_FILE_PREFIX,
+            read_term_dict_entries, vocabulary_directory_blocks, write_external_term_dict,
+            write_path_offsets_file, write_segment_meta, write_source_bytes, FileSegmentStore,
+            PostingsStreamWriter, SegmentDocSourceKind, SegmentMeta, TermDictStreamWriter,
+            Vocabulary, VocabularyImage, DOCS_FILE, PATH_MAP_FILE, PATH_OFFSETS_FILE,
+            SEGMENT_META_FILE, TERM_DICT_FILE, VOCAB_DIRECTORY_PREFIX, VOCAB_FILE_PREFIX,
         },
         writer::IndexDocument,
         DocKey, GitRevision, ManifestId, RepoId, SegmentId, ShardId,
@@ -151,7 +151,7 @@ const ENV_BASE_SNAPSHOT_IN_MEMORY_POSTING_THRESHOLD_BYTES: &str =
     "FLASHGREP_BASE_SNAPSHOT_IN_MEMORY_POSTING_THRESHOLD_BYTES";
 const ENV_BASE_SNAPSHOT_SPILLED_BUCKET_SORT_MAX_RECORDS_PER_RUN: &str =
     "FLASHGREP_BASE_SNAPSHOT_SPILLED_BUCKET_SORT_MAX_RECORDS_PER_RUN";
-const SEGMENT_SCHEMA_FINGERPRINT: &str = "segment-publish-v7";
+const SEGMENT_SCHEMA_FINGERPRINT: &str = "segment-publish-v8";
 const DOCS_MAGIC: &[u8; 8] = b"CGDOCS01";
 const DOCS_VERSION: u32 = 4;
 const PATH_MAP_MAGIC: &[u8; 8] = b"CGPATH01";

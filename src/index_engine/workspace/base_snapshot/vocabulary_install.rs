@@ -10,6 +10,7 @@
 //! rebuild only ever adds the vocabulary file it needs.
 
 use super::*;
+use std::collections::HashSet;
 
 pub(super) fn install_base_snapshot_vocabulary(
     index_root: &Path,
@@ -90,20 +91,30 @@ fn write_shard_dictionary(path: &Path, shard_index: u32, offsets: &[u32]) -> Res
     write_external_term_dict(path, shard_index, offsets)
 }
 
-/// Drops the vocabularies the published snapshot no longer names. A build writes
-/// into a staging root, so this runs against the published root after the
-/// manifest is in place: until then the new vocabulary is not yet referenced and
-/// the old one still is. A reader that opened a superseded manifest may be
-/// mapping a removed file, which Unix keeps alive for the mapping and which
-/// otherwise fails as a retryable open error rather than reading other keys.
+/// Drops the vocabulary files the published snapshot no longer names — the
+/// directory it does not name, and every block no live directory lists. A build
+/// writes into a staging root, so this runs against the published root after the
+/// manifest is in place: until then the new directory is not yet referenced and the
+/// old one still is. A reader that opened a superseded manifest may be mapping a
+/// removed file, which Unix keeps alive for the mapping and which otherwise fails
+/// as a retryable open error rather than reading other keys.
 pub(super) fn remove_unreferenced_vocabularies(
     index_root: &Path,
     keep: Option<&str>,
 ) -> Result<()> {
+    let mut retained = HashSet::new();
+    if let Some(directory) = keep {
+        retained.insert(directory.to_owned());
+        let path = index_root.join(directory);
+        retained.extend(vocabulary_directory_blocks(&fs::read(&path)?)?);
+    }
     for entry in fs::read_dir(index_root)?.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !name.starts_with(VOCAB_FILE_PREFIX) || Some(name) == keep {
+        if !name.starts_with(VOCAB_FILE_PREFIX) && !name.starts_with(VOCAB_DIRECTORY_PREFIX) {
+            continue;
+        }
+        if retained.contains(name) {
             continue;
         }
         fs::remove_file(entry.path())?;
@@ -278,26 +289,67 @@ mod tests {
 
     #[test]
     fn only_the_vocabulary_the_published_manifest_names_survives() {
+        fn entries(keys: &[(u64, u32)]) -> Vec<crate::index_engine::segment::TermDictEntry> {
+            keys.iter()
+                .map(
+                    |(key, offset)| crate::index_engine::segment::TermDictEntry {
+                        key: *key,
+                        postings_offset: *offset,
+                    },
+                )
+                .collect()
+        }
+
         let temp = tempfile::tempdir().expect("temp dir");
         let index_root = temp.path();
-        for name in ["vocab-missing.bin", "vocab-kept.bin"] {
-            fs::write(index_root.join(name), b"vocabulary").expect("write vocabulary");
-        }
+        let kept = VocabularyImage::new(&[entries(&[(1, 1), (2, 2)]), entries(&[(2, 3)])])
+            .expect("image")
+            .0;
+        let kept_artifact = kept.write(index_root).expect("write vocabulary");
+        let kept_blocks = kept
+            .block_files()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+
+        // A directory from an earlier build, one of its blocks, and a block no
+        // directory names: only the first two may survive the sweep.
+        let stale = VocabularyImage::new(&[entries(&[(9, 1)]), entries(&[(9, 2)])])
+            .expect("image")
+            .0;
+        let stale_artifact = stale.write(index_root).expect("write stale vocabulary");
+        fs::write(
+            index_root.join("vocab-000000000000000000000000.bin"),
+            b"orphan",
+        )
+        .expect("orphan block");
         fs::write(index_root.join("BASE_SNAPSHOT_KEY"), b"key").expect("write key");
 
-        remove_unreferenced_vocabularies(index_root, Some("vocab-kept.bin")).expect("sweep");
-        assert!(!index_root.join("vocab-missing.bin").exists());
-        assert!(index_root.join("vocab-kept.bin").exists());
+        remove_unreferenced_vocabularies(index_root, Some(&kept_artifact.name)).expect("sweep");
+        assert!(
+            index_root.join(&kept_artifact.name).exists(),
+            "the directory the manifest names survives"
+        );
+        for block in &kept_blocks {
+            assert!(index_root.join(block).exists(), "{block} is still named");
+        }
+        assert!(!index_root.join(&stale_artifact.name).exists());
+        assert!(!index_root
+            .join("vocab-000000000000000000000000.bin")
+            .exists());
         assert!(
             index_root.join("BASE_SNAPSHOT_KEY").exists(),
             "the sweep only owns vocabulary files"
         );
 
         remove_unreferenced_vocabularies(index_root, None).expect("sweep");
-        assert!(
-            !index_root.join("vocab-kept.bin").exists(),
-            "a snapshot without a vocabulary keeps none"
-        );
+        for block in &kept_blocks {
+            assert!(
+                !index_root.join(block).exists(),
+                "a snapshot without a vocabulary keeps no block"
+            );
+        }
+        assert!(!index_root.join(&kept_artifact.name).exists());
     }
 
     #[test]
