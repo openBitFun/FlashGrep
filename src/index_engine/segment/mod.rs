@@ -33,3 +33,6 @@ pub(crate) use writer::{FileSegmentStore, MemorySegmentStore, SegmentStore};
 
 mod staged;
 pub(crate) use staged::StagedSegmentStore;
+
+#[cfg(test)]
+mod bounds;

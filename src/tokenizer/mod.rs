@@ -129,4 +129,42 @@ mod fold_properties {
         assert_eq!(fold("ΑΣΣ"), "ασσ");
         assert!(fold("ΧΑΣΣΑ").contains(&fold("ΑΣΣ")));
     }
+
+    /// The cost model in `docs/index_complexity_bounds.md` needs the fold to be
+    /// length bounded, not just length linear: every other bound multiplies by
+    /// the folded length. Exhaustive over every Unicode scalar value, so this is
+    /// a proof by exhaustion rather than a sample.
+    #[test]
+    fn lowercase_expansion_is_bounded() {
+        let mut worst_char_count = 0usize;
+        let mut worst = (2u64, 3u64, 0x0130u32); // (bytes in, bytes out, code point)
+        for code_point in 0..=0x10FFFFu32 {
+            let Some(ch) = char::from_u32(code_point) else {
+                continue;
+            };
+            let lowered = ch.to_lowercase().collect::<String>();
+
+            worst_char_count = worst_char_count.max(lowered.chars().count());
+            assert!(
+                lowered.chars().count() <= 2,
+                "U+{code_point:04X} lowers to more than two characters"
+            );
+
+            // Three bytes out per two bytes in is the worst case (U+0130).
+            let (bytes_in, bytes_out) = (ch.len_utf8() as u64, lowered.len() as u64);
+            assert!(
+                2 * bytes_out <= 3 * bytes_in,
+                "U+{code_point:04X} expands past the three-halves byte bound"
+            );
+            if bytes_out * worst.0 > worst.1 * bytes_in {
+                worst = (bytes_in, bytes_out, code_point);
+            }
+        }
+        assert_eq!(worst_char_count, 2, "the doubling case should still exist");
+        assert_eq!(
+            worst,
+            (2, 3, 0x0130),
+            "the worst byte expansion should still be U+0130"
+        );
+    }
 }
