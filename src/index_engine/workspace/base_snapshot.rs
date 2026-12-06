@@ -19,6 +19,7 @@ mod head_cache;
 mod input;
 mod metadata;
 mod reuse;
+mod vocabulary_install;
 mod writer;
 
 use crate::{
@@ -33,13 +34,17 @@ use crate::{
     index_engine::{
         config::{EngineConfig, PostingTokenizerConfig},
         delete::FileDeleteStore,
-        manifest::{FileManifestStore, Manifest, ManifestSource, ManifestStore, SegmentRef},
+        manifest::{
+            FileManifestStore, Manifest, ManifestSource, ManifestStore, SegmentRef, VocabularyRef,
+        },
         reader::{state::SharedSnapshotState, IndexReaderFactory, IndexSnapshotReader},
         segment::{
-            collect_document_posting_terms_from_text, write_path_offsets_file, write_segment_meta,
-            write_source_bytes, FileSegmentStore, PostingsStreamWriter, SegmentDocSourceKind,
-            SegmentMeta, TermDictStreamWriter, DOCS_FILE, PATH_MAP_FILE, PATH_OFFSETS_FILE,
-            SEGMENT_META_FILE,
+            collect_document_posting_terms_from_text, read_term_dict_entries,
+            term_dict_marker_bytes, write_path_offsets_file, write_segment_meta,
+            write_source_bytes, write_term_dict_marker, FileSegmentStore, PostingsStreamWriter,
+            SegmentDocSourceKind, SegmentMeta, TermDictStreamWriter, Vocabulary, VocabularyImage,
+            DOCS_FILE, PATH_MAP_FILE, PATH_OFFSETS_FILE, SEGMENT_META_FILE, TERM_DICT_FILE,
+            VOCAB_FILE_PREFIX,
         },
         writer::IndexDocument,
         DocKey, GitRevision, ManifestId, RepoId, SegmentId, ShardId,
@@ -73,6 +78,9 @@ use self::{
 
 #[cfg(test)]
 use self::reuse::{base_snapshot_shard_id, set_shard_count_override};
+use self::vocabulary_install::{
+    install_base_snapshot_vocabulary, remove_unreferenced_vocabularies,
+};
 #[cfg(test)]
 use self::writer::{
     estimated_term_entry_bytes, merge_sorted_posting_runs, write_sorted_posting_runs,
@@ -143,7 +151,7 @@ const ENV_BASE_SNAPSHOT_IN_MEMORY_POSTING_THRESHOLD_BYTES: &str =
     "FLASHGREP_BASE_SNAPSHOT_IN_MEMORY_POSTING_THRESHOLD_BYTES";
 const ENV_BASE_SNAPSHOT_SPILLED_BUCKET_SORT_MAX_RECORDS_PER_RUN: &str =
     "FLASHGREP_BASE_SNAPSHOT_SPILLED_BUCKET_SORT_MAX_RECORDS_PER_RUN";
-const SEGMENT_SCHEMA_FINGERPRINT: &str = "segment-publish-v5";
+const SEGMENT_SCHEMA_FINGERPRINT: &str = "segment-publish-v6";
 const DOCS_MAGIC: &[u8; 8] = b"CGDOCS01";
 const DOCS_VERSION: u32 = 4;
 const PATH_MAP_MAGIC: &[u8; 8] = b"CGPATH01";
@@ -739,6 +747,15 @@ impl WorkspaceBaseSnapshotIndex {
             Some(3),
         );
         publish_staged_base_snapshot(build_config, &staging_root)?;
+        let published_root = Self::index_root(build_config);
+        let published_manifest = FileManifestStore::open(&published_root)?.load_current()?;
+        remove_unreferenced_vocabularies(
+            &published_root,
+            published_manifest
+                .vocabulary
+                .as_ref()
+                .map(|reference| reference.file.as_str()),
+        )?;
         report_progress(
             on_progress,
             IndexProgressPhase::Writing,

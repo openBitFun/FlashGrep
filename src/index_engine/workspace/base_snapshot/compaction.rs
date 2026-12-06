@@ -59,6 +59,7 @@ impl WorkspaceBaseSnapshotIndex {
                 return Err(AppError::Cancelled);
             }
             let parent = manifest_store.load_current()?;
+            segment_store.attach_manifest(&parent)?;
             let stats = MergeStats {
                 segment_count: parent.active_segments.len(),
                 delete_segment_count: parent.active_delete_segments.len(),

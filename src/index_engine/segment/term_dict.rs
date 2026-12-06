@@ -3,6 +3,7 @@ use std::{
     fs::{self, File},
     io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::Arc,
 };
 
 use rayon::prelude::*;
@@ -13,20 +14,25 @@ use crate::{
     config::TokenizerMode,
     index_engine::{
         config::PostingTokenizerConfig,
-        segment::{advise_mmap_random, encoded_posting_len},
+        segment::{advise_mmap_random, encoded_posting_len, Vocabulary},
         writer::IndexDocument,
     },
     tokenizer::{create, fold, TokenizerOptions},
     AppError, Result,
 };
 
-pub(crate) const TERM_DICT_MAGIC: &[u8; 8] = b"CGTERM01";
-pub(crate) const TERM_DICT_VERSION: u32 = 5;
+pub(crate) const TERM_DICT_MAGIC: &[u8; 8] = b"CGTERM02";
+pub(crate) const TERM_DICT_VERSION: u32 = 6;
 const POSTING_GRAM_LEN: usize = 3;
-const TERM_COUNT_OFFSET: u64 = 12;
+const TERM_FLAGS_OFFSET: u64 = 12;
+const TERM_COUNT_OFFSET: u64 = 16;
+const TERM_SHARD_OFFSET: u64 = 20;
 const TERM_DICT_BUCKET_COUNT: usize = 64;
-const TERM_DICT_HEADER_LEN: usize = 16 + TERM_DICT_BUCKET_COUNT * 4;
-const TERM_DICT_ENTRY_LEN: usize = 12;
+/// magic + version + flags + key count + shard index + bucket counts.
+pub(crate) const TERM_DICT_HEADER_LEN: usize = 24 + TERM_DICT_BUCKET_COUNT * 4;
+pub(crate) const TERM_DICT_ENTRY_LEN: usize = 12;
+/// The dictionary carries no entries and defers to the snapshot vocabulary.
+pub(crate) const TERM_FLAG_EXTERNAL: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TermDictionaryStats {
@@ -39,11 +45,30 @@ pub struct TermDictEntry {
     pub postings_offset: u32,
 }
 
+/// A segment's view of its term dictionary.
+///
+/// A self-contained segment (overlay, delta, merge output) stores its keys and
+/// offsets inline. A sharded base snapshot stores both once, in the snapshot
+/// [`Vocabulary`], and its segment keeps only a header that names its slice, so
+/// the shards never duplicate the key table.
 #[derive(Debug)]
 pub struct TermDictionary {
-    mmap: Mmap,
+    source: DictionarySource,
     count: usize,
-    bucket_ranges: [(usize, usize); TERM_DICT_BUCKET_COUNT],
+}
+
+#[derive(Debug)]
+enum DictionarySource {
+    Inline {
+        mmap: Mmap,
+        /// Boxed because the inline variant also owns the mapping and would
+        /// otherwise dwarf the shared-vocabulary variant.
+        bucket_ranges: Box<[(usize, usize); TERM_DICT_BUCKET_COUNT]>,
+    },
+    External {
+        vocabulary: Arc<Vocabulary>,
+        shard: usize,
+    },
 }
 
 pub(crate) fn build_posting_lists(
@@ -151,6 +176,7 @@ pub(crate) fn write_term_dict_file<V: AsRef<[u32]>>(
     let mut buffer = Vec::new();
     buffer.write_all(TERM_DICT_MAGIC)?;
     write_u32(&mut buffer, TERM_DICT_VERSION)?;
+    write_u32(&mut buffer, 0)?;
     let bucket_counts = posting_key_buckets(posting_lists)
         .iter()
         .map(Vec::len)
@@ -162,6 +188,7 @@ pub(crate) fn write_term_dict_file<V: AsRef<[u32]>>(
             AppError::ValueOutOfRange("term dictionary key count exceeds u32 range".into())
         })?,
     )?;
+    write_u32(&mut buffer, 0)?;
     for bucket_count in bucket_counts {
         write_u32(
             &mut buffer,
@@ -190,6 +217,37 @@ pub(crate) fn write_term_dict_file<V: AsRef<[u32]>>(
     Ok(())
 }
 
+/// The 280-byte dictionary a shard of a sharded snapshot stores: its key count
+/// and the slice of the snapshot vocabulary it posts through. It carries no keys
+/// of its own, and its bytes depend only on the shard, so it stays immutable
+/// across builds.
+pub(crate) fn write_term_dict_marker(
+    path: &Path,
+    shard_index: u32,
+    key_count: usize,
+) -> Result<()> {
+    fs::write(path, term_dict_marker_bytes(shard_index, key_count)?)?;
+    Ok(())
+}
+
+pub(crate) fn term_dict_marker_bytes(shard_index: u32, key_count: usize) -> Result<Vec<u8>> {
+    let mut buffer = Vec::with_capacity(TERM_DICT_HEADER_LEN);
+    buffer.write_all(TERM_DICT_MAGIC)?;
+    write_u32(&mut buffer, TERM_DICT_VERSION)?;
+    write_u32(&mut buffer, TERM_FLAG_EXTERNAL)?;
+    write_u32(
+        &mut buffer,
+        u32::try_from(key_count).map_err(|_| {
+            AppError::ValueOutOfRange("term dictionary key count exceeds u32 range".into())
+        })?,
+    )?;
+    write_u32(&mut buffer, shard_index)?;
+    for _ in 0..TERM_DICT_BUCKET_COUNT {
+        write_u32(&mut buffer, 0)?;
+    }
+    Ok(buffer)
+}
+
 pub(crate) fn ordered_posting_keys<V>(posting_lists: &HashMap<u64, V>) -> Vec<u64> {
     posting_key_buckets(posting_lists)
         .into_iter()
@@ -208,6 +266,8 @@ impl TermDictStreamWriter {
         let mut writer = BufWriter::new(File::create(path)?);
         writer.write_all(TERM_DICT_MAGIC)?;
         write_u32_to(&mut writer, TERM_DICT_VERSION)?;
+        write_u32_to(&mut writer, 0)?;
+        write_u32_to(&mut writer, 0)?;
         write_u32_to(&mut writer, 0)?;
         for _ in 0..TERM_DICT_BUCKET_COUNT {
             write_u32_to(&mut writer, 0)?;
@@ -241,6 +301,7 @@ impl TermDictStreamWriter {
         self.writer.flush()?;
         self.writer.seek(SeekFrom::Start(TERM_COUNT_OFFSET))?;
         write_u32_to(&mut self.writer, self.key_count)?;
+        self.writer.seek(SeekFrom::Current(4))?;
         for bucket_count in self.bucket_counts {
             write_u32_to(&mut self.writer, bucket_count)?;
         }
@@ -251,61 +312,222 @@ impl TermDictStreamWriter {
 }
 
 pub(crate) fn read_term_dict_file(path: &Path) -> Result<Vec<TermDictEntry>> {
+    read_term_dict_entries(path, None)
+}
+
+/// Every entry of a dictionary, whichever way it stores them. `vocabulary` is
+/// required for a shard of a sharded snapshot and ignored for a self-contained
+/// segment.
+pub(crate) fn read_term_dict_entries(
+    path: &Path,
+    vocabulary: Option<&Arc<Vocabulary>>,
+) -> Result<Vec<TermDictEntry>> {
     let bytes = fs::read(path)?;
-    let mut cursor = Cursor::new(bytes.as_slice());
-    let (count, _) = verify_term_dict_cursor(&mut cursor, bytes.len())?;
-    let mut keys = Vec::with_capacity(count);
-    for _ in 0..count {
-        keys.push(TermDictEntry {
-            key: read_u64(&mut cursor)?,
-            postings_offset: read_u32(&mut cursor)?,
-        });
+    let header = TermDictionary::parse_header(&bytes, path)?;
+    match header.shard_index {
+        Some(shard) => {
+            let shard = shard as usize;
+            let vocabulary = vocabulary.ok_or_else(|| {
+                AppError::InvalidIndex(format!(
+                    "segment dictionary {} is a shard of a sharded snapshot, so it needs the snapshot vocabulary",
+                    path.display()
+                ))
+            })?;
+            if shard >= vocabulary.shard_count() {
+                return Err(AppError::InvalidIndex(format!(
+                    "segment dictionary {} names shard {shard} of a {}-shard vocabulary",
+                    path.display(),
+                    vocabulary.shard_count()
+                )));
+            }
+            if vocabulary.shard_key_count(shard) != header.count {
+                return Err(AppError::InvalidIndex(format!(
+                    "segment dictionary {} declares {} keys but its vocabulary slice has {}",
+                    path.display(),
+                    header.count,
+                    vocabulary.shard_key_count(shard)
+                )));
+            }
+            vocabulary.entries(shard)
+        }
+        None => {
+            let mut cursor = Cursor::new(bytes.as_slice());
+            cursor.set_position(TERM_DICT_HEADER_LEN as u64);
+            let mut entries = Vec::with_capacity(header.count);
+            for _ in 0..header.count {
+                entries.push(TermDictEntry {
+                    key: read_u64(&mut cursor)?,
+                    postings_offset: read_u32(&mut cursor)?,
+                });
+            }
+            Ok(entries)
+        }
     }
-    Ok(keys)
+}
+
+pub(crate) struct TermDictHeader {
+    count: usize,
+    /// `Some` when the dictionary defers to the snapshot vocabulary.
+    shard_index: Option<u32>,
 }
 
 impl TermDictionary {
+    /// Open a self-contained dictionary. A shard of a sharded snapshot needs
+    /// [`Self::open_with`], because its keys and offsets live in the vocabulary.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, None)
+    }
+
+    pub fn open_with(path: &Path, vocabulary: Option<Arc<Vocabulary>>) -> Result<Self> {
         let file = File::open(path)?;
         let mmap = unsafe { Mmap::map(&file)? };
         advise_mmap_random(&mmap);
-        let (count, bucket_ranges) = verify_term_dict_bytes(&mmap)?;
+        let header = Self::parse_header(&mmap, path)?;
+        let shard_index = header.shard_index;
+        let source = match shard_index {
+            Some(shard) => {
+                let vocabulary = vocabulary.ok_or_else(|| {
+                    AppError::InvalidIndex(format!(
+                        "segment dictionary {} is a shard of a sharded snapshot, so it needs the snapshot vocabulary",
+                        path.display()
+                    ))
+                })?;
+                let shard = shard as usize;
+                if shard >= vocabulary.shard_count() {
+                    return Err(AppError::InvalidIndex(format!(
+                        "segment dictionary {} names shard {shard} of a {}-shard vocabulary",
+                        path.display(),
+                        vocabulary.shard_count()
+                    )));
+                }
+                if vocabulary.shard_key_count(shard) != header.count {
+                    return Err(AppError::InvalidIndex(format!(
+                        "segment dictionary {} declares {} keys but its vocabulary slice has {}",
+                        path.display(),
+                        header.count,
+                        vocabulary.shard_key_count(shard)
+                    )));
+                }
+                DictionarySource::External { vocabulary, shard }
+            }
+            None => DictionarySource::Inline {
+                bucket_ranges: Self::bucket_ranges(&mmap)?.into(),
+                mmap,
+            },
+        };
         Ok(Self {
-            mmap,
-            count,
-            bucket_ranges,
+            source,
+            count: header.count,
         })
+    }
+
+    pub(crate) fn parse_header(bytes: &[u8], path: &Path) -> Result<TermDictHeader> {
+        if bytes.len() < TERM_DICT_HEADER_LEN {
+            return Err(AppError::InvalidIndex(format!(
+                "term dict {} is short: {} bytes",
+                path.display(),
+                bytes.len()
+            )));
+        }
+        if &bytes[..8] != TERM_DICT_MAGIC {
+            return Err(AppError::InvalidIndex("term dict magic mismatch".into()));
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().expect("version"));
+        if version != TERM_DICT_VERSION {
+            return Err(AppError::InvalidIndex(format!(
+                "unsupported term dict version: {version}"
+            )));
+        }
+        let flags = u32::from_le_bytes(bytes[12..16].try_into().expect("flags"));
+        let count = u32::from_le_bytes(bytes[16..20].try_into().expect("key count")) as usize;
+        let shard_index = u32::from_le_bytes(bytes[20..24].try_into().expect("shard index"));
+        if flags & TERM_FLAG_EXTERNAL == 0 {
+            let expected_len = TERM_DICT_HEADER_LEN
+                .checked_add(count.checked_mul(TERM_DICT_ENTRY_LEN).ok_or_else(|| {
+                    AppError::ValueOutOfRange("term dict size exceeds usize range".into())
+                })?)
+                .ok_or_else(|| {
+                    AppError::ValueOutOfRange("term dict size exceeds usize range".into())
+                })?;
+            if bytes.len() != expected_len {
+                return Err(AppError::InvalidIndex(format!(
+                    "term dict size mismatch: expected {expected_len} bytes, got {}",
+                    bytes.len()
+                )));
+            }
+            return Ok(TermDictHeader {
+                count,
+                shard_index: None,
+            });
+        }
+        if bytes.len() != TERM_DICT_HEADER_LEN {
+            return Err(AppError::InvalidIndex(format!(
+                "external term dict must be {TERM_DICT_HEADER_LEN} bytes, got {}",
+                bytes.len()
+            )));
+        }
+        Ok(TermDictHeader {
+            count,
+            shard_index: Some(shard_index),
+        })
+    }
+
+    fn bucket_ranges(mmap: &[u8]) -> Result<[(usize, usize); TERM_DICT_BUCKET_COUNT]> {
+        let count = u32::from_le_bytes(mmap[16..20].try_into().expect("key count")) as usize;
+        let mut bucket_ranges = [(0usize, 0usize); TERM_DICT_BUCKET_COUNT];
+        let mut cursor_index = 0usize;
+        for (bucket, range) in bucket_ranges.iter_mut().enumerate() {
+            let start = 24 + bucket * 4;
+            let bucket_count =
+                u32::from_le_bytes(mmap[start..start + 4].try_into().expect("bucket")) as usize;
+            *range = (cursor_index, cursor_index + bucket_count);
+            cursor_index += bucket_count;
+        }
+        if cursor_index != count {
+            return Err(AppError::InvalidIndex(format!(
+                "term dict bucket count mismatch: expected {count}, got {cursor_index}"
+            )));
+        }
+        Ok(bucket_ranges)
     }
 
     pub fn len(&self) -> usize {
         self.count
     }
 
-    pub fn postings_offset(&self, key: u64) -> Option<u32> {
-        let (mut left, mut right) = self.bucket_ranges[term_dict_bucket_id(key)];
-        while left < right {
-            let mid = left + (right - left) / 2;
-            let entry = self.entry(mid);
-            match entry.key.cmp(&key) {
-                std::cmp::Ordering::Less => left = mid + 1,
-                std::cmp::Ordering::Greater => right = mid,
-                std::cmp::Ordering::Equal => return Some(entry.postings_offset),
-            }
-        }
-        None
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count == 0
     }
 
-    fn entry(&self, index: usize) -> TermDictEntry {
-        debug_assert!(index < self.count);
-        let start = TERM_DICT_HEADER_LEN + index * TERM_DICT_ENTRY_LEN;
-        let bytes = &self.mmap[start..start + TERM_DICT_ENTRY_LEN];
-        let mut key = [0u8; 8];
-        key.copy_from_slice(&bytes[..8]);
-        let mut postings_offset = [0u8; 4];
-        postings_offset.copy_from_slice(&bytes[8..12]);
-        TermDictEntry {
-            key: u64::from_le_bytes(key),
-            postings_offset: u32::from_le_bytes(postings_offset),
+    pub fn postings_offset(&self, key: u64) -> Option<u32> {
+        match &self.source {
+            DictionarySource::External { vocabulary, shard } => {
+                vocabulary.postings_offset(*shard, key)
+            }
+            DictionarySource::Inline {
+                mmap,
+                bucket_ranges,
+            } => {
+                let (mut left, mut right) = bucket_ranges[term_dict_bucket_id(key)];
+                while left < right {
+                    let mid = left + (right - left) / 2;
+                    let start = TERM_DICT_HEADER_LEN + mid * TERM_DICT_ENTRY_LEN;
+                    let entry_key =
+                        u64::from_le_bytes(mmap[start..start + 8].try_into().expect("entry key"));
+                    match entry_key.cmp(&key) {
+                        std::cmp::Ordering::Less => left = mid + 1,
+                        std::cmp::Ordering::Greater => right = mid,
+                        std::cmp::Ordering::Equal => {
+                            return Some(u32::from_le_bytes(
+                                mmap[start + 8..start + 12]
+                                    .try_into()
+                                    .expect("entry offset"),
+                            ))
+                        }
+                    }
+                }
+                None
+            }
         }
     }
 }
@@ -342,55 +564,7 @@ fn read_u64(cursor: &mut Cursor<&[u8]>) -> Result<u64> {
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn verify_term_dict_bytes(
-    bytes: &[u8],
-) -> Result<(usize, [(usize, usize); TERM_DICT_BUCKET_COUNT])> {
-    let mut cursor = Cursor::new(bytes);
-    verify_term_dict_cursor(&mut cursor, bytes.len())
-}
-
-fn verify_term_dict_cursor(
-    cursor: &mut Cursor<&[u8]>,
-    byte_len: usize,
-) -> Result<(usize, [(usize, usize); TERM_DICT_BUCKET_COUNT])> {
-    let mut magic = [0u8; 8];
-    cursor.read_exact(&mut magic)?;
-    if &magic != TERM_DICT_MAGIC {
-        return Err(AppError::InvalidIndex("term dict magic mismatch".into()));
-    }
-    let version = read_u32(cursor)?;
-    if version != TERM_DICT_VERSION {
-        return Err(AppError::InvalidIndex(format!(
-            "unsupported term dict version: {version}"
-        )));
-    }
-    let count = read_u32(cursor)? as usize;
-    let mut bucket_ranges = [(0usize, 0usize); TERM_DICT_BUCKET_COUNT];
-    let mut cursor_index = 0usize;
-    for range in &mut bucket_ranges {
-        let bucket_count = read_u32(cursor)? as usize;
-        *range = (cursor_index, cursor_index + bucket_count);
-        cursor_index += bucket_count;
-    }
-    if cursor_index != count {
-        return Err(AppError::InvalidIndex(format!(
-            "term dict bucket count mismatch: expected {count}, got {cursor_index}"
-        )));
-    }
-    let expected_len = TERM_DICT_HEADER_LEN
-        .checked_add(count.checked_mul(TERM_DICT_ENTRY_LEN).ok_or_else(|| {
-            AppError::ValueOutOfRange("term dict size exceeds usize range".into())
-        })?)
-        .ok_or_else(|| AppError::ValueOutOfRange("term dict size exceeds usize range".into()))?;
-    if byte_len != expected_len {
-        return Err(AppError::InvalidIndex(format!(
-            "term dict size mismatch: expected {expected_len} bytes, got {byte_len}"
-        )));
-    }
-    Ok((count, bucket_ranges))
-}
-
-fn term_dict_bucket_id(key: u64) -> usize {
+pub(crate) fn term_dict_bucket_id(key: u64) -> usize {
     let mixed = key ^ (key >> 33) ^ (key >> 17);
     (mixed as usize) % TERM_DICT_BUCKET_COUNT
 }

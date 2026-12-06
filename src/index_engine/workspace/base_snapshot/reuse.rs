@@ -10,6 +10,10 @@ pub(super) struct ReusableBaseSnapshotShards {
     pub(super) index_root: PathBuf,
     pub(super) manifest_segments: HashMap<String, SegmentRef>,
     pub(super) shards_by_id: HashMap<u32, WorkspaceBaseSnapshotShardMetadata>,
+    /// The vocabulary the previous snapshot's shards read through. A reused shard
+    /// keeps a 280-byte dictionary marker, so this is what turns it back into
+    /// entries.
+    pub(super) vocabulary: Option<Arc<Vocabulary>>,
 }
 
 struct LinkedReusableShard {
@@ -34,6 +38,11 @@ pub(super) fn reusable_base_snapshot_shards(
 
     let index_root = WorkspaceBaseSnapshotIndex::index_root(build_config);
     let manifest = FileManifestStore::open(&index_root)?.load_current()?;
+    let vocabulary = manifest
+        .vocabulary
+        .as_ref()
+        .map(|reference| Vocabulary::open(&index_root.join(&reference.file)))
+        .transpose()?;
     let manifest_segments = manifest
         .active_segments
         .into_iter()
@@ -48,6 +57,7 @@ pub(super) fn reusable_base_snapshot_shards(
         index_root,
         manifest_segments,
         shards_by_id,
+        vocabulary,
     }))
 }
 
@@ -263,8 +273,22 @@ pub(super) fn base_snapshot_shard_id(logical_path: &str, shard_count: u32) -> u3
 fn base_snapshot_shard_fingerprint(files: &[BaseSnapshotInputFile]) -> String {
     let mut left = crc32fast::Hasher::new();
     let mut right = crc32fast::Hasher::new();
-    left.update(b"base-shard-fingerprint-v1:left");
-    right.update(b"base-shard-fingerprint-v1:right");
+    // The schema fingerprint is part of the shard identity: a format change has
+    // to rebuild every shard, not reuse one written by the previous layout.
+    left.update(
+        format!(
+            "base-shard-fingerprint-v1:{}:left",
+            SEGMENT_SCHEMA_FINGERPRINT
+        )
+        .as_bytes(),
+    );
+    right.update(
+        format!(
+            "base-shard-fingerprint-v1:{}:right",
+            SEGMENT_SCHEMA_FINGERPRINT
+        )
+        .as_bytes(),
+    );
     for file in files {
         update_base_snapshot_shard_hasher(&mut left, file, b"L");
         update_base_snapshot_shard_hasher(&mut right, file, b"R");

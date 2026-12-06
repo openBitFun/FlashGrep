@@ -31,7 +31,8 @@ use crate::{
 };
 
 /// `CGTERM01` + version + key count, then one `u32` per bucket.
-const TERM_DICT_HEADER_LEN: u64 = 16 + 64 * 4;
+// v6 header: magic, version, flags, key count, shard index, bucket counts.
+const TERM_DICT_HEADER_LEN: u64 = 24 + 64 * 4;
 /// One 8-byte term key and one 4-byte posting offset.
 const TERM_DICT_ENTRY_LEN: u64 = 12;
 /// `CGTERM01` + version + term count, then one `u32` length and one encoding

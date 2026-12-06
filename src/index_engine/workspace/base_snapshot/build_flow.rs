@@ -148,6 +148,12 @@ pub(super) fn build_sharded_base_snapshot(
     }
 
     active_segments.sort_unstable_by(|left, right| left.id.0.cmp(&right.id.0));
+    let vocabulary = install_base_snapshot_vocabulary(
+        index_root,
+        &mut active_segments,
+        &mut shard_metadata,
+        previous_snapshot.and_then(|snapshot| snapshot.vocabulary.as_ref()),
+    )?;
     report_progress(
         on_progress,
         IndexProgressPhase::Writing,
@@ -197,6 +203,7 @@ pub(super) fn build_sharded_base_snapshot(
         active_segments,
         active_delete_segments: Vec::new(),
         source,
+        vocabulary,
     })?;
     report_progress(
         on_progress,

@@ -221,6 +221,7 @@ impl WorkspaceBaseSnapshotIndex {
             schema_fingerprint: parent.schema_fingerprint.clone(),
             active_segments,
             active_delete_segments,
+            vocabulary: parent.vocabulary.clone(),
             source: Some(ManifestSource::GitBase {
                 head_commit: target_head.to_string(),
                 config_fingerprint,

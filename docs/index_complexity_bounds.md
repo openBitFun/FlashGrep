@@ -9,6 +9,12 @@ matching the statement. Lemmas 3 to 5 are exact identities and are checked again
 real indexes, not only fixtures; theorems 1 and 2 compose them per segment and per
 workspace, and both are compared against measured workspaces in the evidence section.
 
+A sharded base snapshot now stores its key table once, in a content-addressed
+vocabulary its manifest names (lemma 9), so the term-dictionary term of theorem 2
+is a vocabulary plus one 280-byte marker per shard instead of `12 · K_j` per shard.
+That changes the coefficient, not the growth class, and the last section measures
+both the saving and the write amplification it buys it with.
+
 This note covers the *cost* side. The correctness side (candidates are a superset
 of the real matches, so no hit can be missed) is covered separately by
 [`tests/candidate_completeness.rs`](../tests/candidate_completeness.rs) and the
@@ -25,6 +31,7 @@ fold property tests; this document only assumes the predicates those establish.
 | `W` | `max_sparse_len − min_sparse_len + 1` after the bigram shift, i.e. `(max−2) − (min−2) + 1` as computed in `build_all_intervals`; `W = 6` for the default `3..8` |
 | `T(d)` | the set of term keys `d` is indexed under |
 | `K_j` | distinct keys of segment `j`; `K` alone means the single-segment count |
+| `K_g` | distinct keys over every shard of a base snapshot, i.e. its vocabulary size; `K_g ≤ Σ_j K_j` |
 | `P` | `Σ_d \|T(d)\|`, the total number of posting entries, summed over segments |
 | `S` | `Σ_d` encoded source length, see lemmas 5 and 7 |
 | `m`, `m_base`, `m_o` | segment count of the workspace, its base snapshot and its overlay; `m = m_base + m_o` |
@@ -94,17 +101,26 @@ proptest found that case before the bound was restated. Composition with lemma 1
 gives `|T(d)| ≤ (2 · n_d − 1) · W`. Second, the `min_sparse_len` early return only
 shortens the document, so it never breaks the bound.
 
-## Lemma 3 — `term_dict.bin` is exactly `272 + 12 · K` bytes
+## Lemma 3 — `term_dict.bin` is `280 + 12 · K` bytes, or exactly `280`
 
-**Statement.** `|term_dict.bin| = 16 + 4 · 64 + 12 · K`.
+**Statement.** A dictionary that carries its own keys is `24 + 4 · 64 + 12 · K`
+bytes. A shard of a base snapshot that reads the shared vocabulary (lemma 9) stores
+the header alone, exactly `280` bytes.
 
-**Proof.** The writer emits the magic and version (8 + 4), the key count (4), one
-`u32` per bucket for the 64 buckets (256), then for every key an 8-byte key and a
-4-byte offset into the posting file. Nothing else is written; posting lengths live
-in the posting file.
+**Proof.** The writer emits the magic and version (8 + 4), a flags word (4), the key
+count (4), the shard's slice index (4), one `u32` per bucket for the 64 buckets
+(256), then for every key an 8-byte key and a 4-byte offset into the posting file.
+Nothing else is written; posting lengths live in the posting file. With the external
+flag set the writer stops after the header, because the keys and the offsets of the
+slice live in the vocabulary.
 
-Implementation: `write_term_dict_file` ([`src/index_engine/segment/term_dict.rs:147`](../src/index_engine/segment/term_dict.rs#L147)).
-Enforced by `bounds::term_dict_bytes_follow_the_key_count`.
+Implementation: `write_term_dict_file` and `write_term_dict_marker`
+([`src/index_engine/segment/term_dict.rs`](../src/index_engine/segment/term_dict.rs)).
+Enforced by `bounds::term_dict_bytes_follow_the_key_count` and
+`single_shard_base_snapshot_keeps_its_dictionary_inline`.
+
+The eight bytes this costs over the v5 header (272 → 280) buy the flags word and the
+slice index; the slice index is what lets one vocabulary answer for all shards.
 
 Because the entry width does not depend on `df`, a term that appears in every
 document costs the same 12 bytes here as a term that appears once; its weight
@@ -166,9 +182,9 @@ decision.
 Summing lemmas 3 to 5, a segment of `N` documents occupies
 
 ```
-T = 272 + 12 · K  +  (16 + Σ_t cost(t))  +  (16 + 72 · N + S)
-  = 304 + 12 · K + Σ_t cost(t) + 72 · N + S
-  ≤ 304 + 17 · K + 5 · P + 72 · N + S
+T = 280 + 12 · K  +  (16 + Σ_t cost(t))  +  (16 + 72 · N + S)
+  = 312 + 12 · K + Σ_t cost(t) + 72 · N + S
+  ≤ 312 + 17 · K + 5 · P + 72 · N + S
 ```
 
 and by lemma 2, with `W` the constant window factor,
@@ -189,11 +205,14 @@ most 127 and `varint_len` is one byte for every posting entry. Theorem 1 then
 sharpens to
 
 ```
-T = 304 + 17 · K + P + 72 · N + S        (N ≤ 128, exactly)
+T = 312 + 17 · K + P + 72 · N + S        (N ≤ 128, exactly)
 ```
 
-which is not an estimate: every corpus measured below lands on this value byte
-for byte. The general five-byte form is what a 16 384-document segment needs.
+which is not an estimate: every corpus measured below lands on this value byte for
+byte. The general five-byte form is what a 16 384-document segment needs. Theorem 1
+is stated for a segment that carries its own keys — an overlay segment, a merge
+output, or a one-shard snapshot; a shard of a sharded snapshot drops `12 · K_j` and
+pays the vocabulary once instead (lemma 9).
 
 ## Lemma 6 — query cost
 
@@ -202,6 +221,11 @@ weights and interval enumeration `O(c · W)`; the covering sort
 `O(c · W · log(c · W))`; then, for each covering interval, one bucket lookup plus a
 binary search over the bucket's keys, `O(log(K / 64))`, and one posting decode per
 candidate document, `O(df_t)`.
+
+In a sharded base snapshot the same probe reads the shared vocabulary (lemma 9): the
+bisection runs over the global key list, `O(log(K_g / 64))`, and the offset lookup
+adds one bit test and one rank, both `O(1)`. Since `K_j ≤ K_g ≤ Σ_j K_j`, the class is
+unchanged and the constant grows by two word operations per probed key.
 
 Implementation: `collect_query_sparse_token_hashes` ([`src/tokenizer/sparse.rs:41`](../src/tokenizer/sparse.rs#L41)),
 `build_covering_intervals` ([`src/tokenizer/sparse.rs:131`](../src/tokenizer/sparse.rs#L131)),
@@ -263,52 +287,100 @@ Enforced by `bounds::overlay_segments_follow_the_same_identities`, which publish
 24 documents through the real overlay path and then checks lemmas 3, 4, 5 and
 theorem 1 against the files it wrote.
 
+## Lemma 9 — the shared vocabulary is an exact linear function of the key sets
+
+**Statement.** A base snapshot with `S ≥ 2` shards (here `S` is the shard count)
+stores its key table in one vocabulary file of exactly
+
+```
+V = 280 + 4 · S + 8 · K_g + Σ_j ( ⌈K_g/8⌉ + 4 · ⌈K_g/512⌉ + 4 · K_j )
+```
+
+bytes and gives every shard a 280-byte marker, so the dictionary bytes of the
+snapshot are `V + 280 · S` against `S · 280 + 12 · Σ_j K_j` for self-contained
+dictionaries.
+
+**Proof.** The keys are sorted by `(bucket, key)` and written once, 8 bytes each:
+`8 · K_g`. Each shard then needs to answer `postings_offset(key)` for exactly its
+own `K_j` keys, which is a presence question and an offset:
+- a presence bitmap over the *global* positions, `⌈K_g/8⌉` bytes;
+- one absolute rank per 512 bitmap bits, `4 · ⌈K_g/512⌉` bytes, so a rank is one
+  read plus a popcount of at most 64 bytes;
+- the shard's own offsets, in global position order, `4 · K_j` bytes.
+
+The header is `24 + 4 · 64 = 280` bytes (magic, version, key count, shard count,
+flags, 64 bucket counts) and each shard's key count costs one `u32`, `4 · S`. The
+file name is a digest of exactly these bytes, so equal key sets give an identical
+file and a changed one gives a new name.
+
+A probe is one bisection of the global key list restricted to the key's bucket,
+`log2(K_g / 64)` comparisons and one offset column read, then one bit test, one rank
+and one `u32` read; a key the shard does not post to stops at the bit test. That is
+lemma 6's cost plus two `O(1)` steps.
+
+**Corollary (when it pays).** Substituting `Σ_j K_j = R · K_g`,
+
+```
+V + 280 · S < 280 · S + 12 · Σ_j K_j   ⟺   R > 1 + 0.0166 · S + 35 / K_g
+```
+
+using `⌈K_g/8⌉ + 4⌈K_g/512⌉ ≤ 0.1328 · K_g + 1`. One shard never pays: at `S = 1`
+the left side is `284 + 12.13 · K_g` against `280 + 12 · K_g`, so the build skips the
+file and keeps that dictionary inline. Compare the dense column of the first attempt
+below, which needed `R > 1 + S/3` and therefore lost on the two-shard corpus.
+
+**Where it does not apply.** Overlay segments and merge outputs carry their own keys
+(lemma 3's first form): they are single segments, may be read without the base
+snapshot's manifest, and nothing deduplicates a `K_j` they do not share.
+
+Implementation: `VocabularyImage::encode` and `Vocabulary::postings_offset`
+([`src/index_engine/segment/vocabulary.rs`](../src/index_engine/segment/vocabulary.rs)),
+installed by `install_base_snapshot_vocabulary`
+([`src/index_engine/workspace/base_snapshot/vocabulary_install.rs`](../src/index_engine/workspace/base_snapshot/vocabulary_install.rs)).
+Enforced by `vocabulary::tests::sparse_slices_answer_exactly_like_a_map` (a proptest
+over random key sets and shard partitions, comparing every probe against a `HashMap`),
+`installing_a_vocabulary_preserves_every_shard_lookup`, and
+`sharded_base_snapshot_shares_one_vocabulary_across_its_shards`, which builds a real
+two-shard snapshot and searches it.
+
 ## Theorem 2 — workspace total
 
 A workspace is a base snapshot plus an overlay, and a base snapshot spreads its
 documents over `S ≤ 16` shards, each a segment, where `S` comes from the corpus
 size ([`src/index_engine/workspace/base_snapshot/reuse.rs:215`](../src/index_engine/workspace/base_snapshot/reuse.rs#L215)).
-Writing `m = m_base + m_o ≤ S + 12` for the segment count and summing theorem 1
-over the shards,
+Writing `m = m_base + m_o ≤ S + 12` for the segment count, summing theorem 1 over the
+overlay segments and lemma 9 over the shards,
 
 ```
-T_ws = Σ_j (304 + 12·K_j + Σ_t cost_j(t) + 72·N_j + S_j)  +  M
-     ≤ 304 · m + 17 · Σ_j K_j + 5 · P + 72 · N + S + M
+T_ws = Σ_{j ∈ overlay} (312 + 12·K_j + Σ_t cost_j(t) + 72·N_j + S_j)
+     + Σ_{j ∈ base}    (312            + Σ_t cost_j(t) + 72·N_j + S_j)  +  V + M
+     ≤ 312 · m + 17 · Σ_inline K_j + 5 · P + 72 · N + S + V + M
 ```
 
-where `P = Σ_j P_j` and `M` is the manifest, the marker and the per-segment side
-files (`path_map.bin` and the segment metadata), which are `O(Σ|path| + m)`.
+where `P = Σ_j P_j`, `Σ_inline K_j` sums only the segments that carry their own keys
+(overlay and merge output), and `M` is the manifest, the markers and the per-segment
+side files (`path_map.bin` and the segment metadata), which are `O(Σ|path| + m)`.
 
-The important term is `Σ_j K_j`. Sharding rebuilds the term dictionary *per shard*,
-so a term present in every shard is paid for sixteen times: `Σ_j K_j ≤ 16 · K_global`
-in the worst case, and the measured workspace below indeed carries 334 836 keys for
-182 documents. The sum is nevertheless contained by the posting volume, because a
-key that exists in a shard has at least one posting there:
-
-```
-Σ_j K_j ≤ Σ_j P_j = P
-```
-
-so `17 · Σ_j K_j ≤ 17 · P` and the workspace total collapses to
+The key terms are now split. The shards pay for the vocabulary once, `V`, and
+`K_g ≤ Σ_j K_j ≤ P`, because a key that exists in a shard has at least one posting
+there. The inline segments pay `12 · K_j` each and `Σ_inline K_j ≤ P` for the same
+reason. Together with `V ≤ 344 + 4 · S + 10.2 · K_g + 4 · Σ_j K_j` from lemma 9,
 
 ```
-T_ws ≤ 304 · (S + 12) + 22 · P + 72 · N + S + M = O(P + N + S + M) = O(N · n̄ · W + S + M)
+T_ws ≤ 312 · (S + 12) + 32 · P + 72 · N + S + M + 344 = O(P + N + S + M) = O(N · n̄ · W + S + M)
 ```
 
-Sharding multiplies the term dictionary by up to sixteen and frames the postings
-once per `(term, shard)`, but both factors are absorbed into a constant on the
-posting volume, so neither changes the asymptotics. What they change is the
-*coefficient*: the term dictionary and the framing both scale with `Σ_j K_j`, so
-the shard count is the parameter that sets how much of a workspace is key table
-rather than postings. At sixteen shards the term dictionary is the largest of the
-three files on the corpora measured below; at the count the build now derives it
-stops being.
+Sharding still frames the postings once per `(term, shard)` — `5 · Σ_j K_j`, hidden
+inside the `32 · P` — but it no longer multiplies the keys, and neither factor
+changes the growth class. What the coefficient says is that the key table is now a
+vocabulary plus a marker per shard rather than sixteen copies of the same keys, which
+is what the last section measures.
 
-**Dense corollary.** When every shard holds at most 128 documents, theorem 1's
-sharpened form applies per shard and the workspace bound becomes exact:
+**Dense corollary.** When every segment holds at most 128 documents, theorem 1's
+sharpened form applies per segment and the workspace bound becomes exact:
 
 ```
-T_ws = 304 · m + 17 · Σ_j K_j + P + 72 · N + S + M
+T_ws = 312 · m + 17 · Σ_inline K_j + P + 72 · N + S + V + M
 ```
 
 on every corpus measured below.
@@ -335,8 +407,10 @@ verification work; it is not needed for soundness and is not part of this note.
 
 The three identities hold exactly on real indexes, which is the check that the
 lemmas describe the shipped format rather than a plausible one. These were the
-totals a 16-shard workspace produced, summed over its segments, so `K` here is
-`Σ_j K_j` rather than a global vocabulary:
+totals a 16-shard workspace produced with per-shard dictionaries, summed over its
+segments, so `K` here is `Σ_j K_j` rather than a global vocabulary; a sharded
+workspace built now stores the same postings and documents with `280` per shard
+instead of `280 + 12 · K_j` (lemma 9):
 
 | corpus | `min..max` | `Σ_j N_j` | summed `term_dict.bin` | summed `postings.bin` | summed `docs.bin` |
 | --- | --- | --- | --- | --- | --- |
@@ -365,8 +439,10 @@ the summed per-shard key count that sharding inflates:
 | repeated text, 2.28 MB | 3..8 | 16 | 120 | 58,896 | 441,720 | 184,680 | 1,660,214 | 3,427,094 | 2.06× | exact |
 | overlay, 24 documents | 3..8 | 1 | 24 | 4,427 | 16,887 | 56,824 | 151,588 | 219,136 | 1.45× | exact |
 
-"Exact" means the segment region equals `304·m + 17·Σ_j K_j + P + 72·N + S`
-byte for byte, with only the manifest and the per-segment side files left over;
+"Exact" means the segment region equals `312·m + 17·Σ_j K_j + P + 72·N + S` byte
+for byte (these workspaces predate the shared vocabulary and were measured with a
+`304` per segment, the eight bytes being the v6 header), with only the manifest and
+the per-segment side files left over;
 every one of these corpora keeps fewer than 128 documents per shard, so no delta
 varint exceeds one byte.
 
@@ -439,85 +515,120 @@ one. And the cap binds above 32 MB, so a 59 MB repository still gets sixteen
 shards of 3.7 MB each and sees no change; raising the target or the cap is the
 next lever, and it is the same trade at a different scale.
 
-The duplication can also be removed outright instead of tuned. That was built,
-measured and left out of the format on this branch; the next two subsections are
-the record, because the arithmetic says the idea is worth exactly one shard count
-and the publish path says it costs more than the bytes.
+The duplication is now removed instead of tuned: a sharded base snapshot stores one
+content-addressed vocabulary and gives every shard the 280-byte marker of lemma 3.
+Two attempts reached the format, and only the second one survived its own
+measurements.
 
-### Shared key table: `(280 + 8 · K_global) + Σ_j (280 + 4 · K_global)`
+### The dense column, which lost on the realistic corpus
 
-Deduplicating the vocabulary means the shards stop storing keys. In the v6
-dictionary each one stores a `u32` per *global* key instead — zero where the shard
-has no posting — and the keys themselves live once, in `<snapshot>/keys.bin`. So
-the dictionary becomes
+The first attempt kept the keys in `keys.bin` and gave every shard a `u32` slot per
+*global* key, zero where the shard has no posting:
 
-    dense = (280 + 8 · K_global) + Σ_j (280 + 4 · K_global)
+```
+dense = (280 + 8 · K_g) + Σ_j (280 + 4 · K_g)
+```
 
-against the per-shard `Σ_j (272 + 12 · K_j)` of lemma 3. Writing `R = Σ_j K_j / K_global`
-for the duplication the shard count produces, the shared table is smaller iff
-`3 · R > S + 2`; at one shard it can only add a header, and at eight it needs a
-vocabulary duplicated more than 3.3 times. Measured, on the same three corpora,
-one build per layout, bytes read off disk and the index-only search path timed
-with the same five patterns and warmups on both sides:
+against `Σ_j (272 + 12 · K_j)`. With `R = Σ_j K_j / K_g` the shared table is smaller
+iff `3 · R > S + 2`, so at two shards it needed a vocabulary duplicated more than
+1.67 times. The 2.46 MB corpus repeats its vocabulary 1.29 times and therefore
+*lost* 99 KB, gaining only a second header and a publish problem. On the 16.9 MB
+corpus (`R = 6.17`) it won 46% of the dictionary, but that corpus is eight copies of
+one source tree — the shape that makes the idea look better than it is.
 
-| corpus | `S` | `K_global` | `Σ_j K_j` | `R` | `term_dict` + `keys.bin` | index | index-only p50 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 1.85 MB, 162 docs | 1 | 86,631 | 86,631 | 1.00 | 1,039,844 → 1,040,132 (+288) | 2,533,563 → 2,533,851 | 5.13 / 5.22 → 5.33 / 5.55 ms |
-| 2.46 MB, 214 docs | 2 | 191,068 | 246,503 | 1.29 | 2,958,580 → 3,057,928 (+3.4%) | 5,764,355 → 5,863,699 (+1.7%) | 6.94 / 7.27 → 6.93 / 6.42 ms |
-| 16.9 MB, 1288 docs | 8 | 86,631 | 534,895 | 6.17 | 6,420,916 → 3,467,760 (−46.0%) | 17,556,304 → 14,603,148 (−16.8%) | 33.8 / 41.9 → 42.1 / 39.7 ms |
+The publish problem was the blocker. A shard's dense column is a function of
+`K_g`, so one new gram anywhere changes every shard's `term_dict.bin`, including
+shards whose documents did not change. `term_dict.bin` is a published artifact: a
+segment directory is hard-linked into the next snapshot and the publisher refuses to
+replace a file whose bytes changed (`immutable base snapshot artifact collision`,
+[`build_flow.rs`](../src/index_engine/workspace/base_snapshot/build_flow.rs)), so the
+seven untouched shards collided instead of being reused — the guard firing on a real
+violation, not a fixture. Replacing the files in place is worse: `keys.bin` is read
+by whatever manifest is current, so a reader that opens the index between replacing
+the vocabulary and installing the manifest pairs old columns with a new key table and
+returns the wrong postings.
 
-The 2-shard row is the realistic middle and it loses: `R = 1.29` sits just under
-the `(S + 2) / 3 = 1.33` threshold, so the per-shard column costs 542,532 bytes
-where the deduplicated keys save 443,480: `+99,052` before the second header,
-`+99,348` measured. Only a corpus that repeats most of its vocabulary across
-shards pays, and then it pays well — 8 copies of one source tree share 6.17 times,
-and the whole index drops 16.8%. The index column
-moves by exactly the dictionary delta, because postings and documents are byte
-identical: sharding duplicates keys, not postings.
+### What landed: the sparse column, content addressed and named by the manifest
 
-The query path does not move. A probe is one bisection of one table: `log2 86,631
-≈ 16.4` comparisons against the `log2 66,862 ≈ 16.0` of the shard's own table at
-eight shards, with the same two-level bucket-then-key shape and one offset column
-read instead of one key comparison. The measured medians stay inside the
-run-to-run spread of a single layout. What does move is the rebuild cost, in the
-next subsection.
+Lemma 9's layout avoids the first problem by storing presence, not slots, and the
+second by naming the vocabulary after its own bytes:
 
-### Why it is not in the format: the vocabulary is not content addressed
+- the vocabulary is `vocab-<3 × crc32>.bin`, a digest of the keys, bitmaps, ranks
+  and offsets it holds, so a publish never mutates one — it adds a new name;
+- the manifest carries the name, the key count and the shard count, so a reader that
+  opens the old manifest keeps mapping the old vocabulary, and never pairs new keys
+  with old columns;
+- the shard marker's bytes depend only on `(shard_index, key_count)`, both per-shard
+  facts, so a reused shard publishes the exact file it published before and the
+  hard-link reuse of the publish path is untouched;
+- the superseded vocabulary is removed only after the manifest that names the new one
+  is in place ([`vocabulary_install.rs`](../src/index_engine/workspace/base_snapshot/vocabulary_install.rs)).
+  A reader still mapping it keeps the bytes; a reader that opens it by path after
+  removal gets a retryable miss rather than a mismatched pair.
 
-`term_dict.bin` is a published artifact. A segment directory is hard-linked into
-the next snapshot, and the publisher refuses to replace a file whose bytes changed
-(`immutable base snapshot artifact collision`,
-[`build_flow.rs:549`](../src/index_engine/workspace/base_snapshot/build_flow.rs#L549)).
-A shared key table breaks that: a shard's column is a function of `K_global`, so
-one new gram anywhere in the corpus changes the dictionary of *every* shard,
-including shards whose documents did not change. Measured on the 16.9 MB corpus,
-adding a single file rewrote `keys.bin` and all eight columns, 3.47 MB of
-dictionary where a per-shard layout rebuilds one 0.80 MB dictionary, and the seven
-untouched shards then collided at publish time instead of being reused — the guard
-firing on a real violation, not a fixture.
+Both layouts were built once per corpus from the same sources, bytes read off disk,
+and the index-only search path timed with the same five patterns and warmups. The
+inline column is the counterfactual for the same key sets, `S · 280 + 12 · Σ_j K_j`:
 
-Replacing the files in place instead of colliding is worse. `keys.bin` is read by
-whatever manifest is current, so a reader that opens the index between replacing
-the vocabulary and installing the manifest pairs the old columns with the new key
-table and returns the wrong postings. That window is exactly what the manifest
-switch exists to close, so a shared vocabulary has to be either content addressed
-(`keys-<hash>.bin`, named by the manifest) or folded into the segment id — a change
-to the publish path, not to the writer.
+| corpus | `S` | `K_g` | `Σ_j K_j` | `R` | inline `term_dict` | vocabulary + markers | dictionary Δ | index v5 → v6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1.85 MB, 162 docs | 1 | — | 86,631 | 1.00 | 1,039,844 | 1,039,852 | +8 (header only) | 2,534,055 → 2,533,571 |
+| 2.46 MB, 214 docs | 2 | 191,068 | 246,503 | 1.29 | 2,958,596 | 2,566,164 | −13.3% | 5,765,003 → 5,372,042 (−6.8%) |
+| 16.9 MB, 1288 docs | 8 | 86,631 | 534,895 | 6.17 | 6,420,980 | 2,927,252 | −54.4% | 17,560,198 → 14,062,748 (−19.9%) |
 
-### What the same bytes buy with a sparse column
+Every `vocabulary + markers` figure is lemma 9's identity to the byte:
+`280 + 4·2 + 8·191,068 + 2·(23,884 + 4·374) + 4·246,503 = 2,565,604` bytes of file
+plus `2 × 280` of markers on the two-shard corpus. The one-shard corpus writes no
+vocabulary at all, as its corollary requires, and its index differs from v5 only by
+the eight-byte header growth and a few hundred bytes of manifest metadata.
 
-Storing a `K_global`-bit presence map per shard plus its rank structure
-(`0.125 · K_global + 0.1875 · K_global`) and the shard's own `4 · K_j` offsets
-prices as
+The two-shard row is the one worth keeping in mind: `R = 1.29` clears lemma 9's
+threshold `1.033` comfortably, where the dense column's `1.67` was out of reach. The
+sparse column wins on any corpus that duplicates its vocabulary by more than a
+shard's worth, which is every corpus that has more than one shard.
 
-    sparse = (280 + 8 · K_global) + Σ_j (280 + 0.3125 · K_global + 4 · K_j)
+The postings and document files are byte identical between the layouts — sharding
+duplicates keys, not postings — so the whole index delta is the dictionary delta.
 
-which on the measured `K_global` and `Σ_j K_j` of the table above is 2.63 MB
-against 2.96 MB (−11%) at two shards, 3.05 MB against 6.42 MB (−52%) at eight,
-and 1.07 MB against 1.04 MB (+2.6%) at one, where there is nothing to
-deduplicate. It is the only form of the idea that is smaller at every shard count
-above one, and it inherits the publication constraint unchanged, so it is worth
-building only together with the vocabulary naming above.
+### Cost of the change: query path unchanged, rebuild amplified
+
+The query path does not move. A probe is one bisection of the global key list inside
+the key's bucket, `log2(K_g/64) ≈ 11.6` comparisons on the two-shard corpus against
+the `log2(K_j/64) ≈ 11.7` of the shard's own table, then one bit test, one rank and
+one `u32` read. Measured medians over three runs each, same corpus, same patterns:
+
+| corpus | index-only p50, v5 | index-only p50, v6 |
+| --- | ---: | ---: |
+| 1.85 MB (one shard, identical probe in both layouts) | 4.31 / 4.23 / 4.14 ms | 4.15 / 4.17 / 3.89 ms |
+| 2.46 MB | 5.52 / 5.75 / 5.50 ms | 5.80 / 5.68 / 5.35 ms |
+| 16.9 MB | 31.73 / 31.55 ms | 31.77 / 31.82 ms |
+
+The single-shard row runs the same code in both layouts, so its spread is the noise
+floor: ±5%. The other two rows move inside it, which is why no dictionary-probe cost
+is claimed beyond lemma 6's operation counts.
+
+The rebuild does move. The vocabulary holds every shard's posting offsets, so any
+change that shifts offsets in any shard republishes the whole file, and a new file
+means a fresh 2.5–2.9 MB write. Measured on the same corpora, one changed document,
+bytes counted by inode change:
+
+| corpus | scenario | rewritten, v5 | rewritten, v6 | of which vocabulary |
+| --- | --- | ---: | ---: | ---: |
+| 1.85 MB, 1 shard | new file with new grams | 2,534,924 | 2,534,867 | — (inline) |
+| 2.46 MB, 2 shards | new file with new grams | 2,914,534 | 3,975,283 | 2,566,102 |
+| 2.46 MB, 2 shards | edit that keeps the shard's key set | 2,914,534 | 3,972,357 | 2,565,604 |
+| 16.9 MB, 8 shards | new file with new grams | 2,093,703 | 4,274,294 | 2,925,628 |
+
+The shard-local claim holds exactly: on the eight-shard corpus the other seven shards'
+`postings.bin`, `docs.bin` and `term_dict.bin` keep their inodes, so the extra write
+is the vocabulary and nothing else (`sharded_base_snapshot_keeps_reused_shards_and_swaps_only_the_vocabulary`
+pins this). The amplification is the price of the sharing: a single-document change
+writes 1.4–2.2 MB more than the per-shard layout would, because the offsets of every
+shard live in the same file. Moving the offsets back into the shard dictionaries
+would remove it for edits that keep the key set, at the price of `4 · K_j` in every
+shard file and a per-shard file that is no longer 280 bytes of pure metadata; it is
+not in the format because a new gram still republishes the vocabulary, so it would
+buy back only the rarer case.
 
 ## What this note does not prove
 
@@ -534,3 +645,7 @@ building only together with the vocabulary naming above.
   a cost property, and is proven by the tokenizer property tests, not here.
 - Nothing here bounds `S` from below, so the theorem says nothing about
   compression ratios.
+- The vocabulary bounds *storage*, not the bytes a rebuild writes. Because the
+  offsets of every shard live in one file, a change in one shard republishes it —
+  measured, not bounded, in the rebuild table; a change that keeps the key set still
+  writes `V` bytes.

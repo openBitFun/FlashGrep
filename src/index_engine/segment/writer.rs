@@ -18,9 +18,10 @@ use crate::{
 use super::{
     build_posting_lists, read_segment_meta, write_postings_file, write_segment_documents,
     write_segment_meta, write_term_dict_file, FileSegmentDocTable, PostingLists,
-    SegmentBuildOutput, SegmentMeta, TermDictionary, SEGMENT_META_FILE,
+    SegmentBuildOutput, SegmentMeta, TermDictionary, Vocabulary, SEGMENT_META_FILE,
 };
-const TERM_DICT_FILE: &str = "term_dict.bin";
+use crate::index_engine::manifest::Manifest;
+pub(crate) const TERM_DICT_FILE: &str = "term_dict.bin";
 const POSTINGS_FILE: &str = "postings.bin";
 
 pub trait SegmentStore: Send + Sync {
@@ -28,6 +29,13 @@ pub trait SegmentStore: Send + Sync {
     fn open_segment(&self, id: SegmentId) -> Result<SegmentReaderHandle>;
     /// Ensure this immutable artifact is on disk before publishing a durable manifest.
     fn persist_segment(&self, _id: &SegmentId) -> Result<()> {
+        Ok(())
+    }
+    /// Install whatever the manifest says this store's segments need besides
+    /// their own directory. A sharded base snapshot keeps its key table in one
+    /// vocabulary file, so a reader must know which one the manifest names
+    /// before it opens a segment.
+    fn attach_manifest(&self, _manifest: &Manifest) -> Result<()> {
         Ok(())
     }
     fn remove_segment(&self, id: SegmentId) -> Result<()>;
@@ -87,12 +95,19 @@ impl SegmentStore for MemorySegmentStore {
 }
 
 pub struct FileSegmentStore {
+    index_root: PathBuf,
     segments_dir: PathBuf,
     tokenizer: PostingTokenizerConfig,
     repo_root: Option<PathBuf>,
     base_head_commit: Option<String>,
     git_blob_reader_pool: Option<Arc<GitBlobReaderPool>>,
-    cache: RwLock<HashMap<SegmentId, SegmentReaderHandle>>,
+    vocabulary: RwLock<Option<Arc<Vocabulary>>>,
+    /// Vocabulary file name -> mmap. Reattaching the same manifest is free and a
+    /// reader that keeps an older manifest keeps its own mapping alive.
+    vocabulary_cache: RwLock<HashMap<String, Arc<Vocabulary>>>,
+    /// Keyed by segment and by the vocabulary it was opened against, because one
+    /// vocabulary names a different byte offset for the same shard than another.
+    cache: RwLock<HashMap<(SegmentId, Option<String>), SegmentReaderHandle>>,
     query_source_budget: Option<Arc<super::source_cache::SourceCacheBudget>>,
 }
 
@@ -114,11 +129,14 @@ impl FileSegmentStore {
             _ => None,
         };
         Ok(Self {
+            index_root: index_root.to_path_buf(),
             segments_dir,
             tokenizer,
             repo_root,
             base_head_commit,
             git_blob_reader_pool,
+            vocabulary: RwLock::new(None),
+            vocabulary_cache: RwLock::new(HashMap::new()),
             cache: RwLock::new(HashMap::new()),
             query_source_budget: None,
         })
@@ -147,6 +165,12 @@ impl FileSegmentStore {
     fn segment_dir(&self, id: &SegmentId) -> PathBuf {
         self.segments_dir.join(&id.0)
     }
+
+    fn vocabulary_name_for_cache(&self, vocabulary: &Option<Arc<Vocabulary>>) -> Option<String> {
+        vocabulary
+            .as_ref()
+            .map(|vocabulary| vocabulary.name().to_string())
+    }
 }
 
 impl SegmentStore for FileSegmentStore {
@@ -155,13 +179,62 @@ impl SegmentStore for FileSegmentStore {
         self.write_prepared(&build, &postings)
     }
 
+    fn attach_manifest(&self, manifest: &Manifest) -> Result<()> {
+        let Some(reference) = manifest.vocabulary.as_ref() else {
+            let mut guard = self
+                .vocabulary
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = None;
+            return Ok(());
+        };
+        let vocabulary = {
+            let cached = self
+                .vocabulary_cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&reference.file)
+                .cloned();
+            match cached {
+                Some(vocabulary) => vocabulary,
+                None => {
+                    let loaded = Vocabulary::open(&self.index_root.join(&reference.file)).map_err(
+                        |error| {
+                            crate::AppError::InvalidIndex(format!(
+                                "manifest {} names vocabulary {}, which failed to open: {error}",
+                                manifest.manifest_id.0, reference.file
+                            ))
+                        },
+                    )?;
+                    self.vocabulary_cache
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(reference.file.clone(), Arc::clone(&loaded));
+                    loaded
+                }
+            }
+        };
+        let mut guard = self
+            .vocabulary
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(vocabulary);
+        Ok(())
+    }
+
     fn open_segment(&self, id: SegmentId) -> Result<SegmentReaderHandle> {
+        let vocabulary = self
+            .vocabulary
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let vocabulary_name = self.vocabulary_name_for_cache(&vocabulary);
         {
             let cache = self
                 .cache
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(reader) = cache.get(&id) {
+            if let Some(reader) = cache.get(&(id.clone(), vocabulary_name.clone())) {
                 return Ok(reader.clone());
             }
         }
@@ -173,7 +246,7 @@ impl SegmentStore for FileSegmentStore {
         let doc_table = FileSegmentDocTable::open(&segment_dir)?;
         let doc_addresses_elapsed = doc_addresses_started.elapsed();
         let term_dict_started = Instant::now();
-        let term_dict = TermDictionary::open(&segment_dir.join(TERM_DICT_FILE))?;
+        let term_dict = TermDictionary::open_with(&segment_dir.join(TERM_DICT_FILE), vocabulary)?;
         let term_dict_elapsed = term_dict_started.elapsed();
         let postings_started = Instant::now();
         let posting_lists = PostingLists::open_lazy(term_dict, &segment_dir.join(POSTINGS_FILE))?;
@@ -205,7 +278,7 @@ impl SegmentStore for FileSegmentStore {
             .cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.insert(id, reader.clone());
+        cache.insert((id, vocabulary_name), reader.clone());
         Ok(reader)
     }
 
@@ -218,7 +291,7 @@ impl SegmentStore for FileSegmentStore {
             .cache
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.remove(&id);
+        cache.retain(|(cached, _), _| cached != &id);
         Ok(())
     }
 }
