@@ -194,15 +194,29 @@ def one_run(server: Path, corpus: Path, binary: Path, gap_ms: int) -> dict[str, 
 
 
 def measure(
-    server: Path, corpus: Path, binary: Path, gaps: list[int], runs: int
+    server: Path,
+    corpus: Path,
+    binary: Path,
+    gaps: list[int],
+    runs: int,
+    label: str,
+    side: str,
 ) -> dict[int, dict[str, float]]:
     results: dict[int, dict[str, float]] = {}
     for gap in gaps:
         rows = []
-        for _ in range(runs):
+        for index in range(runs):
             shutdown_daemon(binary, corpus)
             time.sleep(1.5)
+            started_at = time.perf_counter()
             rows.append(one_run(server, corpus, binary, gap))
+            print(
+                f"{label} {side} gap={gap}ms run {index + 1}/{runs}: "
+                f"first {rows[-1]['first']:.1f} ms "
+                f"({time.perf_counter() - started_at:.1f} s)",
+                file=sys.stderr,
+                flush=True,
+            )
         results[gap] = {
             "initialize": statistics.median(row["initialize"] for row in rows),
             "first": statistics.median(row["first"] for row in rows),
@@ -289,11 +303,13 @@ def main() -> int:
         ]
         for label, path, _, _, _ in corpora:
             before = (
-                measure(previous_server, path, binary, gaps, options.runs)
+                measure(previous_server, path, binary, gaps, options.runs, label, "demand")
                 if previous_server is not None
                 else None
             )
-            after = measure(current_server, path, binary, gaps, options.runs)
+            after = measure(
+                current_server, path, binary, gaps, options.runs, label, "prewarm"
+            )
             for gap in gaps:
                 after_row = after[gap]
                 if before is None:

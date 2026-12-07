@@ -54,7 +54,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     steps:
       - name: Checkout
@@ -89,9 +89,12 @@ jobs:
       - name: Measure the cold-start first call
         shell: bash
         env:
-          COLDSTART_RUNS: ${{ inputs.coldstart_runs }}
+          # A cold start costs more on Windows, so the sweep there uses fewer
+          # samples per cell instead of running past the job timeout. Every
+          # column is a median of its own samples; nothing is pooled.
+          COLDSTART_RUNS: ${{ matrix.os == 'windows-latest' && '3' || inputs.coldstart_runs }}
           COLDSTART_BEFORE_REF: ${{ inputs.coldstart_before_ref }}
-          COLDSTART_SUMMARY_TITLE: cold-start first call (${{ matrix.os }})
+          COLDSTART_SUMMARY_TITLE: cold-start first call (${{ matrix.os }}, ${{ matrix.os == 'windows-latest' && '3' || inputs.coldstart_runs }} runs per cell)
         run: |
           args=(--runs "${COLDSTART_RUNS}" --summary-title "${COLDSTART_SUMMARY_TITLE}")
           if [ -n "${COLDSTART_BEFORE_REF}" ]; then
