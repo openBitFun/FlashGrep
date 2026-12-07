@@ -1233,50 +1233,67 @@ once, and shuts the workspace daemon down before every sample. Each column is th
 five cold starts per cell (`3` on Windows), and `gap` is the pause between the `initialize`
 response and the first `tools/call`.
 
-ubuntu-latest, the quieter of the two runners that produced usable numbers:
+All three runners, one job, `coldstart_runs=5` (`3` on Windows), both columns measured with
+the same binary and interleaved run by run inside every cell, first call in ms:
 
-| corpus | client gap | first call, backend spawned on demand | first call, backend prewarmed |
-| --- | ---: | ---: | ---: |
-| 1.85 MB | 0 ms | 29.6 ms | 29.2 ms |
-| 1.85 MB | 20 ms | 28.9 ms | 10.0 ms |
-| 1.85 MB | 40 ms | 27.9 ms | 8.2 ms |
-| 1.85 MB | 80 ms | 28.6 ms | 8.5 ms |
-| 1.85 MB | 160 ms | 28.5 ms | 8.4 ms |
-| 16.9 MB | 0 ms | 43.0 ms | 43.4 ms |
-| 16.9 MB | 20 ms | 42.2 ms | 24.4 ms |
-| 16.9 MB | 40 ms | 43.4 ms | 9.6 ms |
-| 16.9 MB | 80 ms | 42.2 ms | 6.9 ms |
-| 16.9 MB | 160 ms | 42.1 ms | 7.0 ms |
+ubuntu-latest:
 
-macOS-latest, same job, same inputs. This runner is visibly noisier -- the `initialize` column
-ranges over `52.5–79.9 ms` without prewarming and `53.3–119.9 ms` with it -- so only the
-direction is usable:
+| corpus | client gap | spawned on demand | prewarmed | initialize (before / after) | warm (before / after) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1.85 MB | 0 ms | 20.7 | 20.1 (min 19.8) | 33.4 / 34.1 | 3.8 / 4.0 |
+| 1.85 MB | 20 ms | 20.3 | 6.4 (min 6.3) | 33.7 / 33.4 | 3.8 / 3.7 |
+| 1.85 MB | 40 ms | 20.5 | 6.7 (min 6.5) | 33.1 / 33.3 | 3.9 / 3.6 |
+| 1.85 MB | 80 ms | 21.1 | 7.0 (min 6.6) | 33.0 / 33.7 | 3.9 / 3.6 |
+| 1.85 MB | 160 ms | 20.5 | 7.0 (min 6.9) | 33.3 / 33.5 | 3.7 / 3.6 |
+| 16.9 MB | 0 ms | 34.1 | 34.1 (min 33.6) | 33.1 / 33.4 | 4.0 / 4.0 |
+| 16.9 MB | 20 ms | 34.9 | 15.1 (min 13.9) | 33.4 / 33.5 | 4.0 / 4.0 |
+| 16.9 MB | 40 ms | 34.8 | 6.4 (min 6.3) | 33.2 / 33.3 | 4.1 / 3.7 |
+| 16.9 MB | 80 ms | 34.5 | 6.8 (min 6.4) | 33.3 / 33.1 | 4.0 / 3.7 |
+| 16.9 MB | 160 ms | 34.5 | 6.7 (min 6.7) | 33.1 / 33.1 | 4.0 / 3.7 |
 
-| corpus | client gap | first call, backend spawned on demand | first call, backend prewarmed |
-| --- | ---: | ---: | ---: |
-| 1.85 MB | 0 ms | 59.0 ms | 45.2 ms |
-| 1.85 MB | 20 ms | 43.7 ms | 7.3 ms |
-| 1.85 MB | 40 ms | 76.4 ms | 8.7 ms |
-| 1.85 MB | 80 ms | 50.5 ms | 10.2 ms |
-| 1.85 MB | 160 ms | 53.6 ms | 10.9 ms |
-| 16.9 MB | 0 ms | 80.1 ms | 64.2 ms |
-| 16.9 MB | 20 ms | 72.9 ms | 38.7 ms |
-| 16.9 MB | 40 ms | 82.0 ms | 8.6 ms |
-| 16.9 MB | 80 ms | 82.5 ms | 8.3 ms |
-| 16.9 MB | 160 ms | 69.4 ms | 10.3 ms |
+macos-latest, visibly noisier - `initialize` alone ranges over `62.9–90.4 ms` before and
+`64.8–103.5 ms` after - so only the direction is usable:
 
-windows-latest is absent on purpose. The one sweep that completed there ran the whole
-before-column and then the whole after-column, and the runner drifted monotonically over the
-length of the job: every row was slower than the row before it, whichever server it measured.
-The second column therefore reported `219.9 ms` against `909.1 ms` at gap 0 on the small corpus,
-growing to medians of `3.1 s` and `5.1 s` by the end, which measures the order of the sweep and
-not the server. Both sides now alternate run by run inside each cell so drift lands on both
-columns; that version is in `scripts/bench-mcp-coldstart.py` and the Ubuntu numbers above are
-from the earlier, sequential version, where the before-column is flat enough (`28.5–29.6 ms`
-small, `42.1–43.4 ms` large across every gap) to show the runner was not drifting. The
-interleaved version has not been through a runner yet. Windows correctness is covered
-separately: `rust-checks (windows-latest)` builds and runs the whole suite, including the
-prewarm test, on every push.
+| corpus | client gap | spawned on demand | prewarmed | initialize (before / after) | warm (before / after) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1.85 MB | 0 ms | 38.2 | 33.3 (min 28.4) | 76.5 / 74.4 | 5.1 / 4.9 |
+| 1.85 MB | 20 ms | 39.4 | 9.3 (min 6.2) | 62.9 / 92.4 | 5.6 / 4.9 |
+| 1.85 MB | 40 ms | 44.4 | 9.1 (min 6.2) | 66.6 / 75.8 | 5.1 / 4.6 |
+| 1.85 MB | 80 ms | 52.3 | 13.2 (min 7.1) | 85.5 / 64.8 | 6.6 / 20.3 |
+| 1.85 MB | 160 ms | 52.4 | 11.9 (min 6.4) | 69.5 / 78.7 | 6.2 / 7.6 |
+| 16.9 MB | 0 ms | 68.6 | 54.0 (min 41.9) | 90.4 / 70.3 | 7.9 / 4.9 |
+| 16.9 MB | 20 ms | 61.2 | 7.6 (min 6.1) | 68.1 / 82.2 | 5.4 / 5.6 |
+| 16.9 MB | 40 ms | 51.5 | 9.0 (min 6.1) | 66.2 / 73.2 | 5.9 / 5.6 |
+| 16.9 MB | 80 ms | 62.1 | 13.5 (min 7.8) | 73.7 / 103.5 | 7.0 / 6.0 |
+| 16.9 MB | 160 ms | 60.6 | 9.6 (min 8.6) | 86.1 / 91.1 | 6.8 / 6.5 |
+
+windows-latest, the column the earlier sweeps could not produce:
+
+| corpus | client gap | spawned on demand | prewarmed | initialize (before / after) | warm (before / after) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1.85 MB | 0 ms | 65.0 | 62.4 (min 60.3) | 44.4 / 44.4 | 4.5 / 4.2 |
+| 1.85 MB | 20 ms | 67.2 | 43.1 (min 40.2) | 45.5 / 42.9 | 4.6 / 4.7 |
+| 1.85 MB | 40 ms | 65.1 | 17.6 (min 16.9) | 41.6 / 40.7 | 4.3 / 4.5 |
+| 1.85 MB | 80 ms | 60.1 | 10.7 (min 7.9) | 40.7 / 40.1 | 4.0 / 3.1 |
+| 1.85 MB | 160 ms | 59.8 | 9.6 (min 9.1) | 42.0 / 41.8 | 3.9 / 3.5 |
+| 16.9 MB | 0 ms | 69.6 | 70.2 (min 67.2) | 41.5 / 43.3 | 5.9 / 6.7 |
+| 16.9 MB | 20 ms | 68.1 | 47.8 (min 45.7) | 40.9 / 42.3 | 6.2 / 5.5 |
+| 16.9 MB | 40 ms | 73.4 | 28.8 (min 25.6) | 43.2 / 42.2 | 6.7 / 6.1 |
+| 16.9 MB | 80 ms | 75.9 | 14.1 (min 13.7) | 43.8 / 44.9 | 6.5 / 9.1 |
+| 16.9 MB | 160 ms | 70.4 | 14.4 (min 10.2) | 44.6 / 42.1 | 5.7 / 5.1 |
+
+Windows was absent from the first version of this section, and the reason is worth keeping:
+that sweep ran the whole before-column and then the whole after-column, and the runner drifted
+monotonically over the length of the job, so every row was slower than the one before it
+whichever server it measured - `219.9 ms` against `909.1 ms` at gap 0 on the small corpus,
+growing to `3.1 s` and `5.1 s` by the end. Alternating the two servers run by run inside each
+cell is what made the column usable; the numbers above are the first interleaved sweep.
+
+The runner numbers also moved for a reason unrelated to `server.js`: this sweep ran the two
+root-resolution changes described below, which took the cold path from two `git` spawns to
+none. The same job on the same image measured `29.6` and `43.0 ms` at gap 0 on demand earlier
+today; it now measures `20.7` and `34.1 ms`, a drop of `8.9 ms` on both corpora against the
+`~10 ms` the local phase log attributes to those two spawns.
 
 Two things the harness had to be taught, both of which were visible only after the fact. The
 first is that a shutdown has to be *verified*: a daemon that survives a silent failed shutdown
@@ -1284,19 +1301,27 @@ makes the next sample warm, and the column that exists to pay for the boot stops
 Every cell now waits for the daemon's state file to disappear and fails the job if it does not.
 The second is that the throwaway scripts that preceded the harness leaked daemons on this
 workstation -- 365 of them accumulated over a day of sweeps, each holding an open index, before
-they were noticed -- which is a reminder that a long sweep's own side effects can outgrow the
-thing it measures.
+they were noticed. They were not the harness's fault: `connect_stream` spawned one daemon per
+retry pass until the one it was waiting for answered (see "A cold connect starts one daemon,
+once"), so every cold start on a busy machine leaked at least one. A sweep's own side effects
+can outgrow the thing it measures, and they can also be the first evidence of a bug in it.
 
 Three readings of those tables matter.
 
-The spawn-on-demand column is flat in `gap`, because the boot is charged to the tool call
-whenever it arrives. The prewarmed column falls until it meets the warm call (`4.0–5.8 ms` on
-ubuntu, both sides), and on ubuntu it meets it at `40 ms` of gap on the small corpus and `80 ms`
-on the large one. The knee is the boot's own length: the child is forked only after the requests
-already waiting on stdin have been answered, so it starts at about the moment `initialize`
-returns, and a client whose gap is shorter than the boot still waits for the remainder. That
-remainder is `~21 ms` on the small corpus (`29.6` minus `8.5`) and `~36 ms` on the large one,
-which is what the two knee positions measure.
+The spawn-on-demand column is flat in `gap` on all three runners, because the boot is charged
+to the tool call whenever it arrives. The prewarmed column falls to a floor and stays there:
+`6.4–7.0 ms` on ubuntu, `9.1–13.5 ms` on macOS, `9.6–14.4 ms` on Windows (small corpus). The
+floor is set by whatever the first call still pays once the backend is up - the join, the
+workspace open, the query - so it sits a few milliseconds above the warm call rather than on
+top of it.
+
+Where the fall happens is the boot's own length, and each runner puts it somewhere else:
+ubuntu reaches its floor by `20 ms` of gap on the small corpus and `40 ms` on the large one,
+macOS by `20 ms` on both (noisy enough that `9.1` at `40 ms` and `13.2` at `80 ms` are the same
+reading), and Windows only by `80 ms` on the small corpus and `160 ms` on the large one. The
+child is forked only after the requests already on stdin have been answered, so it starts at
+about the moment `initialize` returns, and a client whose gap is shorter than the remaining boot
+still waits for the rest: `~21 ms` on ubuntu's small corpus at gap 0, `~62 ms` on Windows'.
 
 A client that calls a tool in the same tick as `initialize` therefore gains nothing, and no
 reordering inside the server can change that: what is left has to be shaved off the boot
@@ -1304,13 +1329,14 @@ itself (`connect` plus `open` above), not moved again. The order of magnitude is
 client does not pay, because `notifications/initialized`, `tools/list` and a model deciding
 what to search all land in the gap column.
 
-The handshake itself is not charged for this. `initialize` answers in `33.9–35.2 ms` without
-prewarming and `34.1–35.6 ms` with it on ubuntu, and warm calls are `5.2–5.8 ms` against
-`4.0–5.7 ms`. That took one correction: the first version started the child synchronously from
-`main`, which cost `4.6 ms` on every `initialize` (`28.0 ms` → `32.2–33.1 ms`, unmoved across
-all five rows) for a request that had no use for the child. Deferring the start by one turn of
-the event loop with `setImmediate` removed that cost and kept the cold-start numbers, because
-the child still starts long before any tool call.
+The handshake itself is not charged for this. In the interleaved sweep `initialize` answers in
+`33.0–33.7 ms` without prewarming and `33.1–34.1 ms` with it on ubuntu, and warm calls are
+`3.6–4.1 ms` on both sides. That took one correction, visible in the earlier sequential sweep:
+the first version started the child synchronously from `main`, which cost `4.6 ms` on every
+`initialize` (`28.0 ms` → `32.2–33.1 ms`, unmoved across all five rows) for a request that had
+no use for the child. Deferring the start by one turn of the event loop with `setImmediate`
+removed that cost and kept the cold-start numbers, because the child still starts long before
+any tool call.
 
 `mcp_initialize_prewarms_the_backend_before_the_first_tool_call` pins the mechanism: it sends
 only `initialize`, asserts a managed daemon state file appears with no tool call having been
