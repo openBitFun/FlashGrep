@@ -193,37 +193,45 @@ def one_run(server: Path, corpus: Path, binary: Path, gap_ms: int) -> dict[str, 
             process.kill()
 
 
-def measure(
-    server: Path,
+def measure_cell(
+    sides: list[tuple[str, Path]],
     corpus: Path,
-    binary: Path,
-    gaps: list[int],
-    runs: int,
     label: str,
-    side: str,
-) -> dict[int, dict[str, float]]:
-    results: dict[int, dict[str, float]] = {}
-    for gap in gaps:
-        rows = []
-        for index in range(runs):
+    gap: int,
+    runs: int,
+    binary: Path,
+) -> dict[str, dict[str, float]]:
+    """Interleave every sample of both sides inside one cell.
+
+    A runner drifts over a long job, so running one whole column and then the
+    other charges the drift to whichever column ran second -- which is exactly
+    what happened on the Windows runner before this interleaved. Alternating at
+    run granularity keeps both sides under the same conditions.
+    """
+    rows: dict[str, list[dict[str, float]]] = {name: [] for name, _ in sides}
+    for index in range(runs):
+        for name, server in sides:
             shutdown_daemon(binary, corpus)
             time.sleep(1.5)
             started_at = time.perf_counter()
-            rows.append(one_run(server, corpus, binary, gap))
+            rows[name].append(one_run(server, corpus, binary, gap))
             print(
-                f"{label} {side} gap={gap}ms run {index + 1}/{runs}: "
-                f"first {rows[-1]['first']:.1f} ms "
+                f"{label} {name} gap={gap}ms run {index + 1}/{runs}: "
+                f"first {rows[name][-1]['first']:.1f} ms "
                 f"({time.perf_counter() - started_at:.1f} s)",
                 file=sys.stderr,
                 flush=True,
             )
-        results[gap] = {
-            "initialize": statistics.median(row["initialize"] for row in rows),
-            "first": statistics.median(row["first"] for row in rows),
-            "first_min": min(row["first"] for row in rows),
-            "warm": statistics.median(row["warm"] for row in rows),
+    return {
+        name: {
+            "initialize": statistics.median(row["initialize"] for row in side_rows),
+            "first": statistics.median(row["first"] for row in side_rows),
+            "first_min": min(row["first"] for row in side_rows),
+            "warm": statistics.median(row["warm"] for row in side_rows),
         }
-    return results
+        for name, side_rows in rows.items()
+    }
+
 
 
 def materialize_previous_server(before_ref: str) -> Path:
@@ -301,25 +309,20 @@ def main() -> int:
             "| first call, prewarmed | initialize (before / after) | warm (before / after) |",
             "| --- | ---: | ---: | ---: | ---: | ---: |",
         ]
+        sides = [("demand", previous_server)] if previous_server is not None else []
+        sides.append(("prewarm", current_server))
         for label, path, _, _, _ in corpora:
-            before = (
-                measure(previous_server, path, binary, gaps, options.runs, label, "demand")
-                if previous_server is not None
-                else None
-            )
-            after = measure(
-                current_server, path, binary, gaps, options.runs, label, "prewarm"
-            )
             for gap in gaps:
-                after_row = after[gap]
-                if before is None:
+                cell = measure_cell(sides, path, label, gap, options.runs, binary)
+                after_row = cell["prewarm"]
+                if "demand" not in cell:
                     lines.append(
                         f"| {label} | {gap} ms | — | {after_row['first']:.1f} ms "
                         f"(min {after_row['first_min']:.1f}) "
                         f"| {after_row['initialize']:.1f} ms | {after_row['warm']:.1f} ms |"
                     )
                     continue
-                before_row = before[gap]
+                before_row = cell["demand"]
                 lines.append(
                     f"| {label} | {gap} ms | {before_row['first']:.1f} ms "
                     f"| {after_row['first']:.1f} ms (min {after_row['first_min']:.1f}) "
