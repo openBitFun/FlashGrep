@@ -1297,6 +1297,40 @@ stderr is detached when it is spawned; the bridge writes the same format under `
 so a reader can separate process start, connection, open and the pump. `warm_restart_serves_the_restored_view_and_then_settles`
 and `a_ready_repo_reports_its_probe_interval_and_a_growing_view_age` pin the protocol half.
 
+## A cold connect starts one daemon, once
+
+`ManagedDaemonClient::connect_stream` is the path the stdio bridge uses: one stream for the
+life of the bridge process, no ping and no `open_repo` on connections it would throw away.
+It is also the only start path that used to spawn inside the outer wait loop rather than
+inside the startup-lock block. The guard was dropped at the end of every pass, so the next
+pass - two milliseconds later - took the lock again, re-checked the state file, still found
+no daemon (the child it had just started was still resolving and binding), and started a
+second one. `ensure_repo` and `open_repo` hold the lock across the wait and therefore spawn
+once; this one spawned once per pass that beat the bind.
+
+The cost is not the wall clock. The duplicates run in parallel with the daemon that wins, so
+the connect itself did not get slower: `16.9–18.2 ms` before the change and `15.0–17.3 ms`
+after it on the 16.9 MB corpus over six cold starts on a machine at load 4–10, which is noise
+in both directions. The cost is processes nobody can reach. `spawn_daemon` removes the state
+file before starting a child, and the child that binds last overwrites it, so every loser
+keeps an index open with no address recorded anywhere: no client can shut it down, and it
+lives as long as its machine. That is where the 365 `flashgrep serve` processes that had
+collected on the development machine came from - one or more per cold start, over a day of
+measurements.
+
+The evidence is a count, in both forms:
+
+- `managed_connect_spawns_one_daemon_for_a_cold_workspace` points the client's daemon program
+  at a shell wrapper that appends a line and then `exec`s the real binary, connects to a cold
+  temporary workspace, and asserts the log holds exactly one line. Without the fix the same
+  test records 355 lines before its connect returns.
+- Counting `serve` processes whose `--state-file` names the corpus, one MCP first call against
+  the 16.9 MB corpus left 2 daemons before the change and 1 after it, with 0 before the call.
+
+The pin is `#[cfg(unix)]` because its daemon program is a shell script. Windows shares the
+code path and is covered by the ordinary managed-daemon and MCP server tests, which assert
+that a spawned daemon answers and can be shut down; it has no count of its own.
+
 ## What this note does not prove
 
 - No wall-clock bound is claimed or tested, only operation counts and procedures.

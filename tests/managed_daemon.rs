@@ -232,6 +232,72 @@ fn managed_client_reuses_single_daemon_under_concurrent_ensure() {
         .expect("shutdown should succeed");
 }
 
+/// A cold `connect_stream` starts one daemon, not one per retry.
+///
+/// The connect holds the startup lock until the daemon answers. It used to release the lock
+/// at the end of every pass, so the next pass could spawn a second daemon while the first was
+/// still binding; the loser's state file was overwritten and nothing could shut it down again,
+/// which leaked a process per cold start and paid for a second process start. Counting spawns
+/// through a wrapper keeps that visible on the platforms the wrapper runs on.
+#[cfg(unix)]
+#[test]
+fn managed_connect_spawns_one_daemon_for_a_cold_workspace() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !supports_managed_daemon_tests() {
+        return;
+    }
+    let temp = tempdir().expect("temp dir should succeed");
+    let repo_path = temp.path().join("repo");
+    fs::create_dir_all(&repo_path).expect("repo dir should succeed");
+    fs::write(repo_path.join("main.rs"), "const NAME: &str = \"COLD\";\n")
+        .expect("write should succeed");
+    ensure_git_repo_with_head(&repo_path);
+
+    let spawn_log = temp.path().join("spawns.log");
+    let wrapper = temp.path().join("daemon-wrapper.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf 'spawn\\n' >> '{}'\nexec '{}' \"$@\"\n",
+            spawn_log.display(),
+            env!("CARGO_BIN_EXE_flashgrep"),
+        ),
+    )
+    .expect("wrapper should be written");
+    let mut permissions = fs::metadata(&wrapper)
+        .expect("wrapper metadata should be available")
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&wrapper, permissions).expect("wrapper should be executable");
+
+    let managed = ManagedDaemonClient::new().with_daemon_program(wrapper.into_os_string());
+    let open_params = OpenRepoParams {
+        repo_path,
+        storage_root: None,
+        config: RepoConfig::default(),
+        refresh: Default::default(),
+    };
+    let (_stream, _opened) = managed
+        .connect_stream(&open_params)
+        .expect("cold connect should start a daemon");
+
+    let opened = managed
+        .open_repo(open_params)
+        .expect("the daemon the connect started should answer");
+    let spawns = fs::read_to_string(&spawn_log).expect("spawn log should be readable");
+    let client = DaemonClient::new(opened.addr);
+    client
+        .send(flashgrep::daemon::protocol::Request::Shutdown)
+        .expect("shutdown should succeed");
+
+    assert_eq!(
+        spawns.lines().count(),
+        1,
+        "a cold connect should start exactly one daemon, spawned: {spawns}"
+    );
+}
+
 #[test]
 fn managed_state_file_uses_git_root_for_repo_subdirectory() {
     let temp = tempdir().expect("temp dir should succeed");

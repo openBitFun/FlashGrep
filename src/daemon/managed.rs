@@ -271,6 +271,17 @@ impl ManagedDaemonClient {
                     return Ok((stream, params));
                 }
                 self.spawn_daemon(&state_file)?;
+                // Keep the guard across the wait, the same way `open_repo` does. Dropping it
+                // while the child was still binding let the next pass of the outer loop take
+                // the lock again and spawn a second daemon; whichever lost the race had its
+                // state file overwritten, so nothing could ever shut it down, and every cold
+                // start both paid for two process starts and leaked one daemon for good.
+                loop {
+                    if let Some(stream) = connect_from_state_file(&state_file) {
+                        return Ok((stream, params));
+                    }
+                    self.wait_or_timeout(started, "connect")?;
+                }
             }
             self.wait_or_timeout(started, "connect")?;
         }
