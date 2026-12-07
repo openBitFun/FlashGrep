@@ -39,7 +39,6 @@ pub fn serve(options: ServerOptions) -> Result<()> {
         return serve_stdio();
     }
     let listener = TcpListener::bind(&options.bind_addr)?;
-    listener.set_nonblocking(true)?;
     let local_addr = listener.local_addr()?;
     if let Some(path) = options.state_file.as_deref() {
         write_state_file(path, &local_addr.to_string())?;
@@ -54,23 +53,27 @@ pub fn serve(options: ServerOptions) -> Result<()> {
     let running = Arc::new(AtomicBool::new(true));
     let service = DaemonService::new();
 
+    // Accept blocks. A poll loop cannot answer a connection faster than its sleep, and the
+    // 50 ms it used to sleep was the price of every new connection: a client that opens one
+    // per request paid it per request. Shutdown wakes the loop by connecting to it, so the
+    // loop still notices `running` without polling.
     while running.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false)?;
-                let service = service.clone();
-                let running = Arc::clone(&running);
-                thread::spawn(move || {
-                    if let Err(error) = handle_connection(stream, &service, &running) {
-                        eprintln!("daemon connection error: {error}");
-                    }
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(50));
-            }
+        let (stream, _) = match listener.accept() {
+            Ok(accepted) => accepted,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.into()),
+        };
+        if !running.load(Ordering::Relaxed) {
+            break;
         }
+        stream.set_nodelay(true)?;
+        let service = service.clone();
+        let running = Arc::clone(&running);
+        thread::spawn(move || {
+            if let Err(error) = handle_connection(stream, &service, &running, local_addr) {
+                eprintln!("daemon connection error: {error}");
+            }
+        });
     }
 
     service.shutdown_all();

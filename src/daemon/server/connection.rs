@@ -1,11 +1,12 @@
 use std::{
     io::{BufRead, BufReader, BufWriter, Write},
-    net::TcpStream,
+    net::{SocketAddr, TcpStream},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc,
     },
     thread,
+    time::Duration,
 };
 
 use crate::{
@@ -22,6 +23,7 @@ pub(super) fn handle_connection(
     stream: TcpStream,
     service: &DaemonService,
     running: &Arc<AtomicBool>,
+    local_addr: SocketAddr,
 ) -> Result<()> {
     let reader = BufReader::new(stream.try_clone()?);
     let (out_tx, out_rx) = mpsc::channel::<ServerMessage>();
@@ -63,6 +65,7 @@ pub(super) fn handle_connection(
         }
         if is_shutdown {
             running.store(false, Ordering::Relaxed);
+            wake_accept_loop(local_addr);
             break;
         }
     }
@@ -74,6 +77,28 @@ pub(super) fn handle_connection(
         .join()
         .map_err(|_| AppError::Protocol("daemon writer thread panicked".into()))??;
     Ok(())
+}
+
+/// The accept loop blocks in `accept`, so it notices shutdown through a connection of its
+/// own: this one is accepted, found uninteresting because `running` is already false, and
+/// dropped unread.
+fn wake_accept_loop(local_addr: SocketAddr) {
+    let addr = if local_addr.ip().is_unspecified() {
+        match local_addr {
+            SocketAddr::V4(_) => SocketAddr::from(([127, 0, 0, 1], local_addr.port())),
+            SocketAddr::V6(_) => {
+                SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, local_addr.port()))
+            }
+        }
+    } else {
+        local_addr
+    };
+    for _ in 0..10 {
+        if TcpStream::connect(addr).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn write_line_message(writer: &mut impl Write, message: &ServerMessage) -> Result<()> {

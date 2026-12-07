@@ -919,46 +919,69 @@ Killing a daemon and restarting it against an existing index, then answering:
 
 | corpus | restart (`ensure`) | view at restart | first answer | warm p50 (p90) | first answer after the walk | steady query during a walk | walk alone, idle daemon |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1.85 MB, one shard | 450 ms | `300 s`, age 3 ms, `refreshing` | 38.4 ms | 0.25 (0.33) ms | 0.60 ms | 0.25 (0.31) ms, 20/20 refreshing | 34.4 ms |
-| 2.46 MB, two shards | 251 ms | `300 s`, age 3 ms, `refreshing` | 40.7 ms | 0.23 (0.31) ms | 1.02 ms | 0.27 (0.30) ms, 20/20 refreshing | 30.8 ms |
-| 16.9 MB, eight shards | 416 ms | `300 s`, age 4 ms, `refreshing` | 38.6 ms | 0.47 (0.58) ms | 0.88 ms | 0.49 (0.70) ms, 20/20 refreshing | 40.5 ms |
+| 1.85 MB, one shard | 220 ms | `300 s`, age 3 ms, `refreshing` | 3.4 ms | 0.24 (0.29) ms | 0.63 ms | 0.23 (0.28) ms, 20/20 refreshing | 8.3 ms |
+| 2.46 MB, two shards | 232 ms | `300 s`, age 3 ms, `refreshing` | 1.4 ms | 0.29 (0.36) ms | 0.74 ms | 0.25 (0.28) ms, 20/20 refreshing | 5.2 ms |
+| 16.9 MB, eight shards | 195 ms | `300 s`, age 3 ms, `refreshing` | 1.7 ms | 0.52 (0.63) ms | 1.34 ms | 0.50 (0.56) ms, 20/20 refreshing | 16.4 ms |
 
-Three things are being separated here.
+The restart returns before the walk: `view_age_ms` is a few milliseconds and `refreshing`
+is already true, so the overlay came off disk and the walk is owed, not paid. A query
+issued mid-walk on a running daemon costs the quiet p50, and all twenty samples per corpus
+report `refreshing`, so they were answered during the walk rather than after it.
 
-The restart returns before the walk. `view_age_ms` is a few milliseconds and
-`refreshing` is already true, so the overlay came off disk and the walk is owed, not paid;
-`ensure` itself is process spawn and snapshot open, and its spread (`251–450 ms`) is the
-machine, since the same three runs were taken minutes apart.
+The first answer used to cost `38–41 ms` on every corpus, and the note attributed that to
+"the one-time warm-up of the restored reader". That attribution was wrong, and splitting
+it with `FLASHGREP_PHASE_LOG` is what showed it:
 
-A query does not wait for the walk in steady state. Touching one file on a running daemon
-so it owes a probe, then issuing twenty queries while `refreshing` is true, costs
-`0.25 / 0.27 / 0.49 ms` — identical to the quiet p50 above — and all twenty samples report
-`refreshing`, so they were answered mid-walk, not after it. The walk is
-`31–41 ms` of daemon work that no query touches.
+| corpus | first request, daemon side | of which `view_open` | of which `search` | warm request, same daemon |
+| --- | ---: | ---: | ---: | ---: |
+| 1.85 MB, one shard | 3.07 ms | 2.72 ms | 0.34 ms | 0.13 ms |
+| 2.46 MB, two shards | 1.04 ms | 0.23 ms | 0.79 ms | 0.17 ms |
+| 16.9 MB, eight shards | 1.41 ms | 0.33 ms | 1.06 ms | 0.46 ms |
 
-The first answer after a restart is not the walk either. It is `38–41 ms` on all three
-corpora, while the walk is `31/34` on the one-shard corpus and `41` on the eight-shard
-one: the cost does not scale with the 1296 files the big walk visits, so it is the
-one-time warm-up of the restored reader, paid once per process. The same query taken after
-the walk has landed is `0.6–1.0 ms`, and the second query after a restart is already
-`0.3–0.6 ms`, which is the same warm-up observed from the other side.
+- `base_open` is `1–3 µs` on the first request: the base reader is already open, because
+  the startup probe opened it. It was never a reader open.
+- `overlay_open` is `3 µs`, and nothing here reads pages the previous daemon had not just
+  written, so it was never a cold page cache either.
+- The daemon's own first request was `1.0–3.1 ms` while the client measured `38–41 ms`.
+  The difference was on the connection, not in the index: the accept loop ran the listener
+  non-blocking and slept `50 ms` on `WouldBlock`, so a fresh connection waited out the
+  remainder of a poll before the daemon noticed it at all. A `ping` on a connection nobody
+  had used — a request that touches no repo and no index — cost `25–55 ms`, which is the
+  poll, measured directly.
 
-So the walk is amortized: one `26–41 ms` background probe per restart, and the query path
-never pays it — not during a restart, not mid-walk. What the first answer after a restart
-still pays is a warm-up this note does not attribute; against the library's cold open
-(`2.3 / 2.9 / 13.9 ms`, where the eight-shard row is `11.3 ms` of `scan_repository`) a
-daemon warm start is not faster to first answer, and is not meant to be: it wins the
-amortized case, `0.23–0.47 ms` per query against a walk that a one-shot caller pays once
-per process.
+The fix is to block in `accept` and wake the loop with a connection of its own on
+shutdown, plus `TCP_NODELAY` on both ends because requests and responses are small and
+alternate. A fresh-connection ping is now `0.11–0.29 ms`, and the first answer `1.4–3.4 ms`
+against a warm `0.24–0.52 ms`. The walk's own measurement moved with it (`8.3 / 5.2 /
+16.4 ms` where the table said `34.4 / 30.8 / 40.5`): the poll was inflating that row too,
+because the settle poll was a client request like any other.
 
-`examples/daemon_search_report` reproduces every column:
-`restart_ensure_ms` and `restart_view` for the first, `restart_first_search_ms` and
-`restart_query_ms` for the answer, `overlap_query_ms` with `refreshing_samples` for the
-mid-walk case, `restart_probe_ms` for the walk alone, and
+What is left of the first answer is `view_open` — `attach_manifest` finding the base
+reader's vocabulary not yet resident, `0.23–2.72 ms` on the first request and `0 µs` on
+every later one. Prewarming it was tried and does not pay: the startup probe is scheduled
+at `0 ms` and does attach the vocabulary, but a query issued right after `ensure` returns
+wins that race by a wide margin, and doing the attach inside `ensure` moves those
+milliseconds from the first answer to the restart rather than removing them. The honest
+statement is the measured one: the first answer after a restart costs one vocabulary
+attach more than a warm answer, and no mechanism here avoids paying it once.
+
+Removing the poll also changes the comparison this note drew last round: a daemon warm
+start's first answer (`3.4 / 1.4 / 1.7 ms`) is now in the same range as the library's cold
+open (`2.3 / 2.9 / 13.9 ms`) instead of ten times it, and still pays one attach the
+library's `Duration::ZERO` path does not.
+
+`a_new_connection_is_answered_without_waiting_for_a_poll` pins the accept fix by timing
+five fresh-connection pings and asserting the median stays under `20 ms`, which is far
+above a blocking accept and far below the `50 ms` poll it replaced.
+
+`examples/daemon_search_report` reproduces every column: `restart_ensure_ms` and
+`restart_view` for the first, `restart_first_search_ms` and `restart_query_ms` for the
+answer, `restart_ping_ms` for fresh connections, `overlap_query_ms` with
+`refreshing_samples` for the mid-walk case, `restart_probe_ms` for the walk alone, and
 `restart_settled_first_search_ms` for the same first answer after the walk landed.
-`warm_restart_serves_the_restored_view_and_then_settles` and
-`a_ready_repo_reports_its_probe_interval_and_a_growing_view_age` pin the protocol
-half.
+`FLASHGREP_PHASE_LOG=<path>` writes the per-request split above out of the daemon, whose
+stderr is detached when it is spawned. `warm_restart_serves_the_restored_view_and_then_settles`
+and `a_ready_repo_reports_its_probe_interval_and_a_growing_view_age` pin the protocol half.
 
 ## What this note does not prove
 
@@ -990,6 +1013,7 @@ half.
   to it until the first probe lands; `RepoStatus::view` reports `view_age_ms: None` and
   `refreshing: true` for exactly that window, and a client that needs currency has to
   wait for it or ask for `Reconciled`.
-- The `38–41 ms` first answer after a daemon restart is measured, not explained: this
-  note shows it is corpus-independent and therefore not the walk, and does not decompose
-  it further into reader open, page-cache warm-up and whatever else it contains.
+- The first answer after a daemon restart still costs one vocabulary attach more than a
+  warm answer (`0.23–2.72 ms` on the three corpora). This note measures it and shows that
+  prewarming does not remove it, but does not bound how long the attach takes on a larger
+  vocabulary than these corpora have.

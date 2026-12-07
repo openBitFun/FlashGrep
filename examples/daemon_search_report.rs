@@ -195,6 +195,22 @@ fn report_warm_restart(
     }
 
     let client = DaemonClient::new(restarted.addr.clone());
+    // Fresh connections, a request that touches no index at all: whatever this costs is
+    // the daemon noticing the connection, not the answer.
+    let mut pings = Vec::new();
+    for _ in 0..5 {
+        let fresh = DaemonClient::new(restarted.addr.clone());
+        let started = Instant::now();
+        fresh.send(Request::Ping).expect("ping");
+        pings.push(started.elapsed().as_secs_f64() * 1e3);
+    }
+    println!(
+        "restart_ping_ms={:?}",
+        pings
+            .iter()
+            .map(|ms| format!("{ms:.2}"))
+            .collect::<Vec<_>>()
+    );
 
     // The first answer after a restart: it should serve the restored view while the walk
     // runs behind it, and pay whatever one-time reader warm-up is still owed.
