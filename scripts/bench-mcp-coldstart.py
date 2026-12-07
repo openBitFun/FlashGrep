@@ -63,6 +63,13 @@ def daemon_addr(root: Path) -> str | None:
 
 
 def shutdown_daemon(binary: Path, root: Path) -> None:
+    """Stop the workspace daemon and wait for it to really be gone.
+
+    Every cell has to start from no daemon at all, and a daemon that survives a
+    silent failed shutdown would turn the next sample into a warm one -- the
+    column that is supposed to pay for the boot would quietly stop paying for it.
+    The daemon deletes its own state file on exit, so its absence is the signal.
+    """
     addr = daemon_addr(root)
     if addr is None:
         return
@@ -73,6 +80,12 @@ def shutdown_daemon(binary: Path, root: Path) -> None:
         check=False,
         timeout=120,
     )
+    state_path = root / STATE_RELATIVE
+    deadline = time.monotonic() + 10
+    while state_path.exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"daemon for {root} did not shut down; refusing to measure")
+        time.sleep(0.1)
 
 
 def git(root: Path, *args: str) -> None:
