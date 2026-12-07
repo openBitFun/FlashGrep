@@ -68,8 +68,10 @@ def shutdown_daemon(binary: Path, root: Path) -> None:
         return
     subprocess.run(
         [str(binary), "daemon", "shutdown", "--addr", addr],
-        capture_output=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         check=False,
+        timeout=120,
     )
 
 
@@ -87,18 +89,25 @@ def git(root: Path, *args: str) -> None:
         ],
         check=True,
         capture_output=True,
+        timeout=300,
     )
 
 
 def prepare_corpus(root: Path, binary: Path) -> None:
     """Commit the corpus so the daemon can resolve a workspace root, then index it."""
-    subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "init", "-q", str(root)], check=True, capture_output=True, timeout=300
+    )
     git(root, "add", "-A")
     git(root, "commit", "-q", "-m", "corpus")
+    # The daemon this spawns inherits these handles on Windows and keeps them
+    # open, so capturing output here would wait for the daemon to exit.
     subprocess.run(
         [str(binary), "build", "--repo", str(root), "--corpus-mode", "ignore"],
         check=True,
-        capture_output=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=1800,
     )
     shutdown_daemon(binary, root)
 
