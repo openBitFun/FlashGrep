@@ -1193,45 +1193,84 @@ before shutting the child down. A failed start is dropped: `ensureBackend` clear
 error itself.
 
 Whether this pays depends on how long the client waits between `initialize` and the first
-`tools/call`, because the handshake window has to be at least as long as the boot. Measured
-on this machine (load average 4, five cold runs per cell, daemon shut down before each run;
-`gap` is the pause between the `initialize` response and the first call):
+`tools/call`, because the handshake window has to be at least as long as the boot. That is a
+question about one machine's scheduler as much as about this code, and a workstation that is
+never idle cannot answer it, so the numbers below come from the CI runners:
+`scripts/bench-mcp-coldstart.py` (run through the `coldstart_runs` input of `ci.yml`) builds
+both servers from the same checkout, generates the corpora deterministically, indexes them
+once, and shuts the workspace daemon down before every sample. Each column is the median of
+five cold starts per cell (`3` on Windows), and `gap` is the pause between the `initialize`
+response and the first `tools/call`.
 
-| corpus | gap | first call, backend spawned on demand | first call, backend prewarmed |
+ubuntu-latest, the quieter of the two runners that produced usable numbers:
+
+| corpus | client gap | first call, backend spawned on demand | first call, backend prewarmed |
 | --- | ---: | ---: | ---: |
-| 1.85 MB | 0 ms | 47.4 ms | 51.3 ms |
-| 1.85 MB | 20 ms | 47.2 ms | 24.2 ms |
-| 1.85 MB | 40 ms | 46.1 ms | 16.9 ms |
-| 1.85 MB | 80 ms | 42.4 ms | 4.5 ms |
-| 1.85 MB | 160 ms | 44.0 ms | 4.6 ms |
-| 16.9 MB | 0 ms | 47.2 ms | 44.0 ms |
-| 16.9 MB | 20 ms | 45.6 ms | 18.2 ms |
-| 16.9 MB | 40 ms | 46.3 ms | 7.9 ms |
-| 16.9 MB | 80 ms | 46.1 ms | 5.0 ms |
-| 16.9 MB | 160 ms | 46.6 ms | 4.7 ms |
+| 1.85 MB | 0 ms | 29.6 ms | 29.2 ms |
+| 1.85 MB | 20 ms | 28.9 ms | 10.0 ms |
+| 1.85 MB | 40 ms | 27.9 ms | 8.2 ms |
+| 1.85 MB | 80 ms | 28.6 ms | 8.5 ms |
+| 1.85 MB | 160 ms | 28.5 ms | 8.4 ms |
+| 16.9 MB | 0 ms | 43.0 ms | 43.4 ms |
+| 16.9 MB | 20 ms | 42.2 ms | 24.4 ms |
+| 16.9 MB | 40 ms | 43.4 ms | 9.6 ms |
+| 16.9 MB | 80 ms | 42.2 ms | 6.9 ms |
+| 16.9 MB | 160 ms | 42.1 ms | 7.0 ms |
 
-Two readings of that table matter.
+macOS-latest, same job, same inputs. This runner is visibly noisier -- the `initialize` column
+ranges over `52.5–79.9 ms` without prewarming and `53.3–119.9 ms` with it -- so only the
+direction is usable:
 
-The spawn-on-demand column is flat in `gap`, because the boot is charged to the tool call no
-matter when it arrives. The prewarmed column falls until it meets the warm call
-(`2.9–4.7 ms`), and it meets it at `80 ms` of gap. The knee is where the residual boot lands:
-`initialize` is answered `~60 ms` after the process is spawned, the backend is ready
-`~76–96 ms` after the same instant, so `20–40 ms` of boot still overflows the handshake. A
-synthetic client that calls a tool in the same tick as `initialize` gains nothing.
+| corpus | client gap | first call, backend spawned on demand | first call, backend prewarmed |
+| --- | ---: | ---: | ---: |
+| 1.85 MB | 0 ms | 59.0 ms | 45.2 ms |
+| 1.85 MB | 20 ms | 43.7 ms | 7.3 ms |
+| 1.85 MB | 40 ms | 76.4 ms | 8.7 ms |
+| 1.85 MB | 80 ms | 50.5 ms | 10.2 ms |
+| 1.85 MB | 160 ms | 53.6 ms | 10.9 ms |
+| 16.9 MB | 0 ms | 80.1 ms | 64.2 ms |
+| 16.9 MB | 20 ms | 72.9 ms | 38.7 ms |
+| 16.9 MB | 40 ms | 82.0 ms | 8.6 ms |
+| 16.9 MB | 80 ms | 82.5 ms | 8.3 ms |
+| 16.9 MB | 160 ms | 69.4 ms | 10.3 ms |
 
-The `~60 ms` of the handshake is node starting up and loading this file; the boot cannot start
-before `main` runs, so no further reordering inside the server can move it earlier. Shrinking
-the remaining overflow means shortening the boot itself (`connect` plus `open` above), not
-moving it again.
+windows-latest is absent on purpose. The one sweep that completed there ran the whole
+before-column and then the whole after-column, and the runner drifted monotonically over the
+length of the job: every row was slower than the row before it, whichever server it measured.
+The second column therefore reported `219.9 ms` against `909.1 ms` at gap 0 on the small corpus,
+growing to medians of `3.1 s` and `5.1 s` by the end, which measures the order of the sweep and
+not the server. Both sides now alternate run by run inside each cell so drift lands on both
+columns; that version is in `scripts/bench-mcp-coldstart.py` and the Ubuntu numbers above are
+from the earlier, sequential version, where the before-column is flat enough (`28.5–29.6 ms`
+small, `42.1–43.4 ms` large across every gap) to show the runner was not drifting. The
+interleaved version has not been through a runner yet. Windows correctness is covered
+separately: `rust-checks (windows-latest)` builds and runs the whole suite, including the
+prewarm test, on every push.
 
-Nothing on the response path regressed. `initialize` answers in `59–73 ms` with prewarming
-against `57–72 ms` without it, apart from one `95.6 ms` sample in the prewarmed 1.85 MB batch
-that was taken while the machine was momentarily busy; warm calls are `2.9–4.7 ms` on both
-sides. Starting the child from `main` is therefore not visible in the handshake.
+Three readings of those tables matter.
 
-A real client does more than `initialize` in that window: it sends `notifications/initialized`,
-then `tools/list`, and then a model decides which tool to call. All of that lands in the gap
-column, which is why the prewarmed numbers are the ones a user sees.
+The spawn-on-demand column is flat in `gap`, because the boot is charged to the tool call
+whenever it arrives. The prewarmed column falls until it meets the warm call (`4.0–5.8 ms` on
+ubuntu, both sides), and on ubuntu it meets it at `40 ms` of gap on the small corpus and `80 ms`
+on the large one. The knee is the boot's own length: the child is forked only after the requests
+already waiting on stdin have been answered, so it starts at about the moment `initialize`
+returns, and a client whose gap is shorter than the boot still waits for the remainder. That
+remainder is `~21 ms` on the small corpus (`29.6` minus `8.5`) and `~36 ms` on the large one,
+which is what the two knee positions measure.
+
+A client that calls a tool in the same tick as `initialize` therefore gains nothing, and no
+reordering inside the server can change that: what is left has to be shaved off the boot
+itself (`connect` plus `open` above), not moved again. The order of magnitude is what a real
+client does not pay, because `notifications/initialized`, `tools/list` and a model deciding
+what to search all land in the gap column.
+
+The handshake itself is not charged for this. `initialize` answers in `33.9–35.2 ms` without
+prewarming and `34.1–35.6 ms` with it on ubuntu, and warm calls are `5.2–5.8 ms` against
+`4.0–5.7 ms`. That took one correction: the first version started the child synchronously from
+`main`, which cost `4.6 ms` on every `initialize` (`28.0 ms` → `32.2–33.1 ms`, unmoved across
+all five rows) for a request that had no use for the child. Deferring the start by one turn of
+the event loop with `setImmediate` removed that cost and kept the cold-start numbers, because
+the child still starts long before any tool call.
 
 `mcp_initialize_prewarms_the_backend_before_the_first_tool_call` pins the mechanism: it sends
 only `initialize`, asserts a managed daemon state file appears with no tool call having been
