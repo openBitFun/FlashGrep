@@ -1295,6 +1295,35 @@ none. The same job on the same image measured `29.6` and `43.0 ms` at gap 0 on d
 today; it now measures `20.7` and `34.1 ms`, a drop of `8.9 ms` on both corpora against the
 `~10 ms` the local phase log attributes to those two spawns.
 
+Two more interleaved sweeps of the same inputs - `47848832884` and `47862168211`, the second on
+the commit that added this paragraph - say how much of the level is the runner. Same rows, same
+job, same image, medians in ms:
+
+| runner | sweep | spawn on demand, gap 0 (1.85 / 16.9 MB) | prewarmed floor (1.85 / 16.9 MB) | `initialize` |
+| --- | --- | ---: | ---: | ---: |
+| ubuntu | A | 20.7 / 34.1 | 6.4–7.0 / 6.4–6.8 | 33.0–33.7 |
+| ubuntu | B | 15.7 / 27.2 | 3.9–5.1 / 4.9–7.3 | 21.9–22.7 |
+| ubuntu | C | 20.9 / 33.8 | 6.1–6.9 / 6.1–6.6 | 32.6–33.4 |
+| macOS | A | 38.2 / 68.6 | 9.1–13.2 / 7.6–9.6 | 62.9–90.4 |
+| macOS | C | 46.8 / 63.1 | 6.0–9.2 / 7.0–8.1 | 46.3–97.6 |
+| Windows | A | 65.0 / 69.6 | 9.6–14.4 / 14.1–28.8 | 40.1–45.5 |
+| Windows | B | 71.3 / 83.2 | 10.5–12.3 / 16.6–30.5 | 45.8–49.2 |
+| Windows | C | 82.3 / 103.2 | 12.5–16.6 / 18.9–31.1 | 60.5–63.9 |
+
+`initialize` moves by a third between ubuntu sweeps B and C - `21.9–22.7 ms` against
+`32.6–33.4 ms` - which is the runner's own variance and not the server's, since both sweeps run
+the same bytes. What survives every sweep is the shape: the demand column is flat in `gap`, the
+prewarmed floor sits at a fifth to a third of the demand cell, and the gap at which the floor is
+reached tracks the boot. Windows is the platform where that matters most: its cold call is
+`60–103 ms` and its `initialize` `40–64 ms`, so a client has to leave `80–160 ms` between the
+handshake and the first tool call before prewarming pays at all - the largest gap of the three.
+
+One sweep did not produce numbers: `47848832884` lost both macOS jobs, which GitHub cancelled
+after `15m1s` with no `runner_name` and no steps recorded - macOS runner capacity, the same
+constraint its annotation warns about. `47862168211` re-ran the whole matrix and came back green
+on all six jobs (`rust-checks` 2m38s/2m48s/8m10s and `mcp-coldstart` 4m1s/4m55s/1h4m19s for
+ubuntu/macOS/Windows).
+
 Two things the harness had to be taught, both of which were visible only after the fact. The
 first is that a shutdown has to be *verified*: a daemon that survives a silent failed shutdown
 makes the next sample warm, and the column that exists to pay for the boot stops paying for it.
