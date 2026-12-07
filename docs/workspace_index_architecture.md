@@ -142,6 +142,9 @@ daemon workspace runtime 兼容边界已经收敛为 Git-only：
 ```rust
 pub struct WorkspaceIndexOptions {
     pub build_config: BuildConfig,
+    /// How long a resolved view answers queries before the worktree is probed again.
+    /// `Duration::ZERO` reconciles on every query.
+    pub probe_interval: Duration,
 }
 
 pub struct WorkspaceIndex;
@@ -154,7 +157,13 @@ impl WorkspaceIndex {
     pub fn status(&self) -> Result<IndexStatus>;
     pub fn probe_freshness(&self) -> Result<WorkspaceFreshness>;
     pub fn probe_freshness_if_due(&self, ttl: Duration) -> Result<WorkspaceFreshness>;
+    pub fn refresh_workspace_view(&self) -> Result<WorkspaceViewFreshness>;
     pub fn search(&self, query: &QueryConfig) -> Result<SearchResults>;
+    pub fn search_with_filter_outcome(
+        &self,
+        query: &QueryConfig,
+        filter: Option<&PathFilter>,
+    ) -> Result<WorkspaceQueryOutcome>;
     pub fn snapshot(&self) -> Result<WorkspaceSnapshot>;
 }
 
@@ -166,6 +175,6 @@ impl WorkspaceSnapshot {
 
 ## Current Limits
 
-- daemon runtime 已经按 `base + dirty catalog + published overlay` 工作；库层 `WorkspaceIndex` 仍是偏本地工具语义的按需 workspace facade。
+- daemon runtime 已经按 `base + dirty catalog + published overlay` 工作；库层 `WorkspaceIndex` 仍是偏本地工具语义的按需 workspace facade。它按 `probe_interval` 复用已解析的视图，超期时服务旧视图并报 `ReadyDirty`、后台重建；`probe_interval = ZERO` 时每次查询同步对账。daemon 的 `ReadyClean/ReadyDirty` 相位、probe 节奏（无 watcher 100ms / 有 watcher 300s）不受影响。
 - dirty catalog 是轻量持久化状态；未发布 overlay 丢失依赖 startup rescan 恢复。
 - query 执行层仍是第一版实现，reader 查询与 verify 还有继续优化空间。

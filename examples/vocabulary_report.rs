@@ -163,6 +163,7 @@ fn existing_document(repo: &Path) -> PathBuf {
 fn open_workspace(config: &BuildConfig) -> WorkspaceIndex {
     WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: config.clone(),
+        ..Default::default()
     })
     .expect("open workspace")
 }

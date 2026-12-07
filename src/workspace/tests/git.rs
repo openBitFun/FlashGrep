@@ -16,6 +16,7 @@ fn git_workspace_status_uses_filtered_dirty_paths() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
     let status = workspace.status().expect("status should succeed");
@@ -43,6 +44,7 @@ fn git_workspace_status_detects_files_revealed_by_gitignore_change() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
     let status = workspace.status().expect("status should succeed");
@@ -70,6 +72,7 @@ fn git_workspace_status_skips_new_files_that_cannot_enter_the_index() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
     let status = workspace.status().expect("status should succeed");

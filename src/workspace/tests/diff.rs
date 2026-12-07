@@ -23,6 +23,7 @@ fn unchanged_files_are_compared_by_stat_instead_of_being_read() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
     let diff = workspace
@@ -56,6 +57,7 @@ fn rewriting_a_file_with_the_same_content_is_not_a_modification() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
     let diff = workspace
@@ -75,6 +77,7 @@ fn changing_content_reports_the_file_as_modified() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
     let diff = workspace
@@ -96,6 +99,7 @@ fn binary_files_are_not_reported_as_new() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
     let diff = workspace
@@ -116,6 +120,7 @@ fn deleted_files_are_reported_and_missing_ones_stay_missing() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
     let diff = workspace
@@ -129,7 +134,8 @@ fn deleted_files_are_reported_and_missing_ones_stay_missing() {
 }
 
 /// A repeat query resolves the same base publication and the same diff, so the overlay
-/// it already materialized has to be reused instead of cleared and written again.
+/// it already materialized has to be reused instead of cleared and written again, and an
+/// edit made inside the probe interval has to wait for the explicit refresh.
 #[test]
 fn a_repeat_query_reuses_the_materialized_overlay() {
     let repo = TestRepo::new();
@@ -139,12 +145,14 @@ fn a_repeat_query_reuses_the_materialized_overlay() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
     let first = workspace
-        .search(&query("DIRTY"))
+        .search_with_filter_outcome(&query("DIRTY"), None)
         .expect("search should run");
-    assert_eq!(first.matched_lines, 1);
+    assert_eq!(first.results.matched_lines, 1);
+    assert_eq!(first.view.state, WorkspaceViewState::ReadyClean);
     let after_first = overlay_state(&repo.index);
     assert!(
         !after_first.is_empty(),
@@ -152,9 +160,10 @@ fn a_repeat_query_reuses_the_materialized_overlay() {
     );
 
     let second = workspace
-        .search(&query("DIRTY"))
+        .search_with_filter_outcome(&query("DIRTY"), None)
         .expect("search should run");
-    assert_eq!(second.matched_lines, 1);
+    assert_eq!(second.results.matched_lines, 1);
+    assert_eq!(second.view.state, WorkspaceViewState::ReadyClean);
     assert_eq!(
         overlay_state(&repo.index),
         after_first,
@@ -162,10 +171,30 @@ fn a_repeat_query_reuses_the_materialized_overlay() {
     );
 
     repo.write("dirty.rs", "const NAME: &str = \"DIRTY_TWO\";\n");
-    let third = workspace
-        .search(&query("DIRTY_TWO"))
+    let stale = workspace
+        .search_with_filter_outcome(&query("DIRTY_TWO"), None)
         .expect("search should run");
-    assert_eq!(third.matched_lines, 1);
+    assert_eq!(
+        stale.results.matched_lines, 0,
+        "a view inside the probe interval answers for the worktree it saw"
+    );
+    assert_eq!(stale.view.state, WorkspaceViewState::ReadyClean);
+
+    assert_eq!(
+        workspace
+            .refresh_workspace_view()
+            .expect("refresh should succeed")
+            .state,
+        WorkspaceViewState::ReadyClean
+    );
+    assert_eq!(
+        workspace
+            .search(&query("DIRTY_TWO"))
+            .expect("search should run")
+            .matched_lines,
+        1,
+        "the refreshed view should see the edit"
+    );
     assert_ne!(
         overlay_state(&repo.index),
         after_first,

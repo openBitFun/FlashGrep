@@ -42,6 +42,7 @@ fn main() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: config.clone(),
+        ..Default::default()
     })
     .expect("open workspace");
     let started = std::time::Instant::now();

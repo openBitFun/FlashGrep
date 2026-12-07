@@ -375,6 +375,26 @@ impl WorkspaceBaseSnapshotIndex {
         Self::metadata_path_for_root(&Self::index_root(build_config))
     }
 
+    /// The manifest the index root commits to, read from the pointer file alone.
+    ///
+    /// Opening a snapshot reads the manifest and every segment header, which costs more
+    /// than a query over it. A publication replaces the pointer, so a caller that already
+    /// holds a reader can compare this one small file to know the reader is still the
+    /// committed publication.
+    pub(crate) fn committed_manifest_id(build_config: &BuildConfig) -> Result<Option<String>> {
+        let path = Self::index_root(build_config).join("CURRENT_MANIFEST");
+        let name = match fs::read_to_string(&path) {
+            Ok(name) => name,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(name.strip_suffix(".json").unwrap_or(name).to_owned()))
+    }
+
     pub fn open(build_config: &BuildConfig) -> Result<Self> {
         Self::open_read_only(build_config)
     }

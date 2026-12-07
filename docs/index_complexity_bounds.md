@@ -772,10 +772,12 @@ Lemma 6 counts the work a query does once it holds a reader. The entry point dec
 whether it holds one at all, and whether it also pays to make the index consistent with
 the worktree. The three shipped paths differ by exactly that:
 
-- `SearchEngine::search_with_filter` builds a `WorkspaceIndex` and, per call, opens a
-  committed reader, diffs the worktree against the snapshot, materializes the overlay
-  segments the diff implies, and then searches. One snapshot open per search, not two:
-  the existence check reads the manifest instead of opening the snapshot a second time.
+- `SearchEngine::search_with_filter` keeps one `WorkspaceIndex` for the engine's lifetime
+  and searches the view that index already resolved: the base reader, the worktree diff
+  and the overlay segments are opened and built once and reused, and a worktree probe
+  runs at most once per `probe_interval` rather than per call. The engine opens no
+  committed reader of its own — the existence check reads the manifest instead of opening
+  the snapshot a second time.
 - The daemon keeps a repo runtime whose base reader is created when a publication lands
   (`open_base_snapshot_reader` caches it, publishing clears it) and whose overlay is
   materialized by the dirty-catalog probe, so a warm query opens nothing and diffs
@@ -811,23 +813,23 @@ and not the open — it is the consistency work: a worktree diff plus an overlay
 pays once per publication instead of once per query. The same path's cold open, for
 reference, was `7.2 / 26.4 / 41.1 ms` in that session.
 
-These are the numbers before this round's change to that consistency work; the
-subsection below is the same table after it.
+These are the numbers before the two rounds below that changed this consistency work; each
+of those subsections re-measures the same table.
 
 The lesson for the bounds is that lemma 6's operation count is not where the entry
 points diverge: a query that re-derives worktree consistency per call costs what the
 diff costs, and no layout choice moves that term. `examples/daemon_search_report`
-reproduces the daemon column, `examples/workspace_phase_report` the phase split, and
-`examples/vocabulary_report` the index-only medians the table above cross-checks.
+reproduces the daemon column, `examples/workspace_phase_report` the phase split plus the
+served-versus-probe split, and `examples/vocabulary_report` the index-only medians the
+table above cross-checks.
 
 ### The consistency work does not have to re-read the tree
 
-Moving that diff to a background probe would change what the in-process entry point
-promises: `workspace_snapshot_freezes_materialized_overlay_snapshot` pins a query that
-lands after `WorkspaceIndex::snapshot()` having seen the edit made in between, so the
-facade has to reconcile per query. The daemon can serve a cached view because it
-publishes out of band and reports `ReadyDirty`; the in-process facade has no such state
-to report. What that work was spending, though, was not the walk:
+The daemon serves a published view and reports `ReadyClean`/`ReadyDirty`; the in-process
+facade reconciled against the worktree on every query, because a query that landed after
+`WorkspaceIndex::snapshot()` had to see the edit made in between. That contract is what
+the facade now states instead of what it pays for. What the per-query reconcile was
+spending, though, was not the walk:
 
 - The diff read **every file in the repository** and compared a `crc32` of its contents
   against the snapshot, to answer a question the snapshot's own metadata already
@@ -845,22 +847,42 @@ to report. What that work was spending, though, was not the walk:
   than the dirty path set is what makes this sound — a new file rewritten in place keeps
   the same path set and must not reuse the old overlay, and
   `a_repeat_query_reuses_the_materialized_overlay` pins both halves.
+- The remaining walk is a schedule, not a per-query cost. `WorkspaceIndexOptions`
+  carries `probe_interval`: a view younger than it answers directly, an older one also
+  answers but reports `WorkspaceViewState::ReadyDirty` and is replaced by a background
+  probe, and `Duration::ZERO` reconciles before every answer, which is the strong
+  consistency a one-shot caller gets. One probe runs at a time; a failure surfaces on
+  the next answer as `WorkspaceViewFreshness::refresh_error` instead of being swallowed
+  while stale answers keep coming. The default `250 ms` sits between the daemon's `100
+  ms` poll fallback and its `300 s` watcher-driven probe, because the walk is the whole
+  cost being amortized: an interval shorter than a walk would keep the probe permanently
+  in flight.
+- Opening the base snapshot was a per-query cost that a published view does not have.
+  Opening reads `CURRENT_MANIFEST`, the manifest, and every segment header — on the
+  eight-shard corpus that is `1.5 ms` of the `2.1 ms` a served query was still paying.
+  A publication replaces the pointer file, so comparing that one small file against the
+  publication the cached reader was opened from is enough to know the reader is still
+  committed; `WorkspaceBaseSnapshotIndex::committed_manifest_id` reads it and the view
+  reuses the reader while it matches.
 
-A/B in one session on identical corpus state, stashing the change, means over 20 samples
-and medians over 40 per pattern:
+A/B in one session on identical corpus state, stashing the change, `vocabulary_report`
+medians over 40 samples per pattern. The "first fix" column was measured in its own
+session, so its absolute values differ slightly from the "before" column re-measured
+here:
 
-| corpus | index-only p50 before → after | cold open + search before → after | phase total before → after | worktree diff before → after | overlay build before → after |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 1.85 MB, one shard | 4.09 → **1.85 ms** | 6.25 → **2.96 ms** | 7.93 → **2.29 ms** | 5.23 → **1.68 ms** | 1.88 → **0.03 ms** |
-| 2.46 MB, two shards | 6.10 → **2.43 ms** | 7.60 → **3.64 ms** | 9.03 → **2.94 ms** | 6.01 → **1.99 ms** | 1.89 → **0.03 ms** |
-| 16.9 MB, eight shards | 32.01 → **13.14 ms** | 40.43 → **15.25 ms** | 43.17 → **13.66 ms** | 38.26 → **11.11 ms** | 1.94 → **0.03 ms** |
+| corpus | per-query p50: original → first fix → now | cold open + search: original → first fix → now |
+| --- | ---: | ---: |
+| 1.85 MB, one shard | 4.09 → 1.85 → **0.18 ms** (2.52 before, in this session) | 6.25 → 2.96 → **3.26 ms** |
+| 2.46 MB, two shards | 6.10 → 2.43 → **0.21 ms** (2.77 before, in this session) | 7.60 → 3.64 → **4.17 ms** |
+| 16.9 MB, eight shards | 32.01 → 13.14 → **0.53 ms** (14.39 before, in this session) | 40.43 → 15.25 → **16.99 ms** |
 
-What is left on the eight-shard corpus is the walk itself: `11.1 ms` of `13.7 ms` is
-`scan_repository` visiting 1296 files, which no cache keyed on file content can remove,
-because the walk is what proves the content did not move. That is the term the daemon
-avoids by probing out of band rather than per query, and it is why the daemon answers in
-`0.40 ms` where the facade now answers in `13 ms`: the facade is buying a stronger
-answer, not spending it.
+The same three corpora through `workspace_phase_report`, which splits the probe from the
+answer and reports both: a served query is `0.17 / 0.18 / 0.44 ms`, while resolving the
+view still costs `1.9 / 2.4 / 11.9 ms` (`11.3 ms` of the last being `scan_repository`
+visiting 1296 files). So the walk is unchanged and still the whole of the probe; what
+changed is how often a query pays it. Cold open is within noise of the previous round
+(`4.13 → 4.16 ms` on two shards, `15.9 → 17.0 ms` on eight): the first query still walks
+the tree and opens the snapshot, and that is the price of the first answer.
 
 The stat contract is the same one a build system or `git status` relies on: content that
 changes without moving `size` or `modified_at` is reported as unchanged. Every writer
@@ -886,6 +908,10 @@ note's soundness claims do not cover.
 - The worktree diff decides content only for files whose size or modification time
   moved, so content rewritten with both restored is reported as unchanged. The index
   bounds are unaffected; the freshness claim is, and nothing here tests for that case.
+- The facade's staleness is bounded by `probe_interval` plus the duration of one walk,
+  not by zero: a `ReadyDirty` answer reflects the worktree as of `view_age`, and the
+  note does not bound how long a refresh takes, only that a query does not wait for it.
+  `Duration::ZERO` is the only setting under which every answer is current.
 - The vocabulary bounds *storage*, not the bytes a rebuild writes. Lemma 9's
   `B · (1 − e^{−u/B})` model of touched blocks is derived under a uniform hash and
   checked against three measurements; it is not a bound, and an adversarial key set

@@ -43,19 +43,6 @@ fn hit_paths(workspace: &WorkspaceIndex, pattern: &str) -> Vec<String> {
     paths
 }
 
-fn hit_paths_current_view(workspace: &WorkspaceIndex, pattern: &str) -> Vec<String> {
-    let mut paths = workspace
-        .search(&query(pattern))
-        .expect("test should succeed")
-        .flattened_line_matches()
-        .into_iter()
-        .map(|matched| matched.path)
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths.dedup();
-    paths
-}
-
 #[test]
 fn build_base_snapshot_with_progress_emits_build_phases() {
     let repo = TestRepo::new();
@@ -67,6 +54,7 @@ fn build_base_snapshot_with_progress_emits_build_phases() {
         let mut on_progress = |event| events.push(event);
         WorkspaceIndex::open(WorkspaceIndexOptions {
             build_config: repo.trigram_build_config(),
+            ..Default::default()
         })
         .expect("test should succeed")
         .ensure_base_snapshot_with_options(
@@ -113,6 +101,7 @@ fn build_base_snapshot_with_progress_and_cancel_stops_before_writing_snapshot() 
     let mut should_cancel = || true;
     let result = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.trigram_build_config(),
+        ..Default::default()
     })
     .expect("test should succeed")
     .ensure_base_snapshot_with_options(
@@ -141,6 +130,7 @@ fn build_base_snapshot_with_progress_reports_scanning_before_publish_in_mock_git
     let mut should_cancel = || false;
     let result = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.trigram_build_config(),
+        ..Default::default()
     })
     .expect("test should succeed")
     .ensure_base_snapshot_with_options(
@@ -164,6 +154,7 @@ fn workspace_index_searches_latest_worktree_when_base_is_stale() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.trigram_build_config(),
+        ..Default::default()
     })
     .expect("test should succeed");
     workspace
@@ -197,13 +188,14 @@ fn workspace_index_search_uses_current_workspace_view_without_manual_diff() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.trigram_build_config(),
+        ..Default::default()
     })
     .expect("test should succeed");
     workspace
         .ensure_base_snapshot()
         .expect("test should succeed");
 
-    let paths = hit_paths_current_view(&workspace, "DIRTY_NAME");
+    let paths = hit_paths(&workspace, "DIRTY_NAME");
 
     assert_eq!(
         paths,
@@ -214,6 +206,8 @@ fn workspace_index_search_uses_current_workspace_view_without_manual_diff() {
     );
 }
 
+/// A snapshot pins the overlay it materialized; the live facade answers from the view
+/// `snapshot()` installed until it is told to reconcile, and then sees the edit.
 #[test]
 fn workspace_snapshot_freezes_materialized_overlay_snapshot() {
     let repo = TestRepo::new();
@@ -224,6 +218,7 @@ fn workspace_snapshot_freezes_materialized_overlay_snapshot() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.trigram_build_config(),
+        ..Default::default()
     })
     .expect("test should succeed");
     workspace
@@ -248,12 +243,50 @@ fn workspace_snapshot_freezes_materialized_overlay_snapshot() {
         .into_iter()
         .map(|matched| matched.path)
         .collect::<Vec<_>>();
-    let workspace_paths = hit_paths_current_view(&workspace, "DIRTY_TWO");
+    let frozen_paths = hit_paths(&workspace, "DIRTY_TWO");
 
     assert_eq!(snapshot_paths, vec![tracked.to_string_lossy().into_owned()]);
     assert!(snapshot_new_paths.is_empty());
+    assert!(
+        frozen_paths.is_empty(),
+        "a query inside the probe interval answers from the view snapshot() installed"
+    );
+
+    workspace
+        .refresh_workspace_view()
+        .expect("test should succeed");
     assert_eq!(
-        workspace_paths,
+        hit_paths(&workspace, "DIRTY_TWO"),
+        vec![
+            added.to_string_lossy().into_owned(),
+            tracked.to_string_lossy().into_owned()
+        ]
+    );
+}
+
+/// The same facade with a zero probe interval reconciles on every query, which is the
+/// contract a one-shot caller gets.
+#[test]
+fn workspace_query_reconciles_every_time_without_a_probe_interval() {
+    let repo = TestRepo::new();
+    let tracked = repo.write("tracked.rs", "const NAME: &str = \"BASE_NAME\";\n");
+    repo.build();
+
+    let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
+        build_config: repo.trigram_build_config(),
+        probe_interval: Duration::ZERO,
+    })
+    .expect("test should succeed");
+    workspace
+        .ensure_base_snapshot()
+        .expect("test should succeed");
+    assert_eq!(hit_paths(&workspace, "DIRTY_TWO"), Vec::<String>::new());
+
+    rewrite_with_fresh_mtime(&tracked, "const NAME: &str = \"DIRTY_TWO\";\n");
+    let added = repo.write("new.rs", "const NAME: &str = \"DIRTY_TWO\";\n");
+
+    assert_eq!(
+        hit_paths(&workspace, "DIRTY_TWO"),
         vec![
             added.to_string_lossy().into_owned(),
             tracked.to_string_lossy().into_owned()
@@ -271,6 +304,7 @@ fn workspace_index_hides_deleted_base_results() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.trigram_build_config(),
+        ..Default::default()
     })
     .expect("test should succeed");
     workspace
@@ -290,6 +324,7 @@ fn workspace_status_reports_dirty_files_without_refresh_step() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.trigram_build_config(),
+        ..Default::default()
     })
     .expect("test should succeed");
     workspace
@@ -314,6 +349,7 @@ fn workspace_index_exposes_git_snapshot_identity() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.trigram_build_config(),
+        ..Default::default()
     })
     .expect("test should succeed");
 
@@ -336,6 +372,7 @@ fn workspace_index_git_base_snapshot_skips_untracked_files_when_head_matches_wor
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.trigram_build_config(),
+        ..Default::default()
     })
     .expect("test should succeed");
 
@@ -361,6 +398,7 @@ fn workspace_index_switches_to_new_git_head_after_commit() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.trigram_build_config(),
+        ..Default::default()
     })
     .expect("test should succeed");
 
@@ -393,6 +431,7 @@ fn workspace_probe_freshness_if_due_reuses_cache_until_ttl_expires() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.trigram_build_config(),
+        ..Default::default()
     })
     .expect("test should succeed");
     workspace
@@ -428,6 +467,7 @@ fn workspace_json_report_reflects_latest_worktree_view() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.trigram_build_config(),
+        ..Default::default()
     })
     .expect("test should succeed");
     workspace
