@@ -1247,6 +1247,15 @@ interleaved version has not been through a runner yet. Windows correctness is co
 separately: `rust-checks (windows-latest)` builds and runs the whole suite, including the
 prewarm test, on every push.
 
+Two things the harness had to be taught, both of which were visible only after the fact. The
+first is that a shutdown has to be *verified*: a daemon that survives a silent failed shutdown
+makes the next sample warm, and the column that exists to pay for the boot stops paying for it.
+Every cell now waits for the daemon's state file to disappear and fails the job if it does not.
+The second is that the throwaway scripts that preceded the harness leaked daemons on this
+workstation -- 365 of them accumulated over a day of sweeps, each holding an open index, before
+they were noticed -- which is a reminder that a long sweep's own side effects can outgrow the
+thing it measures.
+
 Three readings of those tables matter.
 
 The spawn-on-demand column is flat in `gap`, because the boot is charged to the tool call
