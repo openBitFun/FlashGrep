@@ -48,6 +48,14 @@ pub struct ManagedDaemonClient {
     retry_interval: Duration,
 }
 
+/// How long to wait between attempts while a daemon starts.
+///
+/// The daemon writes its state file as soon as it binds and its accept loop blocks instead of
+/// polling, so becoming reachable is a question of the daemon's boot (tens of milliseconds),
+/// not of a poll period. The `100 ms` this used to sleep was most of a cold start: the client
+/// served a full sleep through a daemon that was already listening.
+const DEFAULT_STARTUP_RETRY_INTERVAL: Duration = Duration::from_millis(2);
+
 #[derive(Debug, Clone)]
 pub struct EnsuredRepo {
     pub addr: String,
@@ -68,7 +76,7 @@ impl Default for ManagedDaemonClient {
         Self {
             daemon_program: None,
             start_timeout: configured_daemon_start_timeout(),
-            retry_interval: Duration::from_millis(100),
+            retry_interval: DEFAULT_STARTUP_RETRY_INTERVAL,
         }
     }
 }
@@ -88,6 +96,8 @@ impl ManagedDaemonClient {
         self
     }
 
+    /// Caps how long a wait between startup attempts sleeps. The deadline set by
+    /// [`Self::with_start_timeout`] bounds the whole wait either way.
     pub fn with_retry_interval(mut self, interval: Duration) -> Self {
         self.retry_interval = interval;
         self
@@ -523,6 +533,20 @@ mod tests {
 
     use super::{located_workspace, select_daemon_program, ManagedDaemonClient};
     use crate::config::GitMode;
+    use std::time::Duration;
+
+    #[test]
+    fn the_default_startup_poll_never_outlives_a_daemon_boot() {
+        // A daemon writes its state file as soon as it binds, so a wait between attempts only
+        // has to cover binding, not a poll period. This was 100 ms and was most of a cold
+        // start; it must not drift back up.
+        let client = ManagedDaemonClient::new();
+        assert!(
+            client.retry_interval <= Duration::from_millis(10),
+            "startup poll is {}, which a cold start pays in full",
+            client.retry_interval.as_millis()
+        );
+    }
 
     #[test]
     fn located_workspace_walks_up_to_the_worktree_root() {

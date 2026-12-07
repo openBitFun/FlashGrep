@@ -1142,6 +1142,47 @@ the first daemon start is stat calls.
 ensure from `repo/src` reaches the same daemon and returns the same `repo_id` as an ensure
 from `repo`, and leaves no storage root behind in the subdirectory.
 
+### Nothing idles the daemon out; the cold start was a sleep
+
+The guess that the daemon exits when idle does not hold. `serve` returns only when
+`running` goes false, and the one place that sets it is the `Shutdown` request handler;
+`StateFileGuard::drop` removes the state file only if it still names this pid and address, so
+a dying daemon cannot delete its successor's file either. Empirically: leave a daemon alone
+with no connections and check back.
+
+| idle time | daemon pid | next bridge `connect` |
+| --- | --- | --- |
+| 0 s | alive | — |
+| 30 s | alive | — |
+| 60 s | alive | — |
+| 90 s | alive | 0.48 ms |
+
+A daemon therefore serves a workspace until the machine or the user stops it, and the
+`130 ms` cold first call is paid once per workspace per boot, not per MCP session. What it
+really was: `100 ms` of `ManagedDaemonClient`'s retry interval. After spawning, the client
+slept a full interval before re-checking the state file, and the interval was chosen when the
+daemon's accept loop still polled at `50 ms`. The accept loop blocks now, so the wait was
+sleeping through a daemon that had already bound.
+
+The interval is `2 ms` and the cold start drops with it:
+
+| measurement | before | after |
+| --- | ---: | ---: |
+| bridge `connect` phase, daemon started by the bridge | 116–122 ms | 15.8–25.5 ms |
+| bridge `open` phase on that path | 12.5–19.4 ms | 13.0–17.4 ms |
+| `search_code` first call, no daemon running, 1.85 MB | 133.6–144.6 ms | 38.9–47.6 ms |
+| `search_code` first call, no daemon running, 16.9 MB | 139.9–140.2 ms | 39.2–45.4 ms |
+| `flashgrep build`, no daemon running, 1.85 MB | 152.0–157.9 ms | 35.5–52.4 ms |
+| `search_code` warm call, 16.9 MB | 9.3–10.3 ms | 9.3–10.3 ms |
+| `flashgrep build` warm, 1.85 MB | 5.8–6.7 ms | 6.2–6.5 ms |
+
+What is left of a cold start is the daemon's own work: binding, resolving the root once, and
+opening the base snapshot. The direct bridge split shows it (`connect` `15.8–25.5 ms`,
+`open` `13.0–17.4 ms`, ten samples). Hiding the rest behind the MCP client's own handshake
+would mean starting the bridge from `initialize` instead of on the first tool call, which is
+a change to the server's lifecycle rather than to this wait, so it is not in this round.
+`the_default_startup_poll_never_outlives_a_daemon_boot` fails if the interval climbs back.
+
 `examples/daemon_search_report` reproduces every column: `restart_ensure_ms` and
 `restart_view` for the first, `restart_first_search_ms` and `restart_query_ms` for the
 answer, `restart_ping_ms` for fresh connections, `overlap_query_ms` with
