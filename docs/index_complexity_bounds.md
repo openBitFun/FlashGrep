@@ -974,6 +974,40 @@ library's `Duration::ZERO` path does not.
 five fresh-connection pings and asserting the median stays under `20 ms`, which is far
 above a blocking accept and far below the `50 ms` poll it replaced.
 
+### Every entry point that opened a connection paid it
+
+The poll was not a daemon-internal detail. Anything that opens a connection per call paid
+it per call, and the daemon's entry points differ in exactly how many they open. A/B on one
+machine, one corpus state, the old binary against this one, with the daemon's pid checked
+either side so no run is measuring a restart:
+
+| path | fresh connections | before | after |
+| --- | --- | ---: | ---: |
+| `flashgrep daemon status` (one process, one request) | 1 | 53.9 ms | 6.3 ms |
+| `flashgrep daemon search` | 1 | 54.4 ms | 6.8 ms |
+| `flashgrep build` against a warm daemon (ping + ensure) | 2 | 107 ms | 41 ms |
+| MCP `search_code`, first call, 1.85 MB | several, once | 194 ms | 47.7 ms |
+| MCP `search_code`, first call, 16.9 MB | several, once | 155.9 ms | 44.7 ms |
+| MCP `search_code`, warm calls | none | 12 ms | 12 ms |
+
+The arithmetic is the point: one connection cost `~47 ms`, so one connection per process
+made a `6 ms` CLI `6.3 ms`, two made it `107 ms`, and the first MCP call came out at `194
+ms`, which is its `45 ms` of work plus several of those connections. Five samples per CLI
+row and eight per MCP row, medians; the per-run spread was `42–60 ms` before and
+`5.8–7.3 ms` after.
+
+The MCP row needs one correction to what this note implied last round. The bridge does not
+open a connection per call: `serve_managed_stdio_bridge` opens one stream and pumps both
+directions through it, and the MCP server keeps that bridge for the workspace's lifetime.
+Warm calls are `12 ms` in both builds, which is the evidence — a per-call connection would
+have carried the `47 ms` with it. What the first call pays is the bridge's own start-up:
+`ManagedDaemonClient` pings the daemon on one connection, sends `open_repo` on a second, and
+the bridge then opens the stream it pumps. That is why the first call collapses and the
+rest do not move.
+
+What is left of the MCP first call is `spawn` (~`6 ms`), one `open_repo` round trip
+(`~10 ms`) and node's IPC, none of it transport. The CLI rows are down to process start.
+
 `examples/daemon_search_report` reproduces every column: `restart_ensure_ms` and
 `restart_view` for the first, `restart_first_search_ms` and `restart_query_ms` for the
 answer, `restart_ping_ms` for fresh connections, `overlap_query_ms` with
