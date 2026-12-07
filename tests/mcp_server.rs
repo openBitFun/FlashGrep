@@ -14,7 +14,7 @@ use tempfile::tempdir;
 use flashgrep::daemon::{protocol::Request, DaemonClient};
 
 #[test]
-fn mcp_initialize_and_tools_list_do_not_open_invalid_default_repo() {
+fn mcp_invalid_default_repo_only_fails_the_tool_call() {
     if !node_is_available() {
         return;
     }
@@ -501,6 +501,79 @@ fn mcp_dispatches_ping_without_waiting_for_search() {
         "search response should follow: {second}"
     );
     assert_ne!(second["result"]["isError"], Value::Bool(true), "{second}");
+
+    drop(stdin);
+    server.wait_or_kill();
+    shutdown_managed_daemon(&repo_path);
+}
+
+#[test]
+fn mcp_initialize_prewarms_the_backend_before_the_first_tool_call() {
+    if !node_is_available() {
+        return;
+    }
+
+    let temp = tempdir().expect("temp dir should succeed");
+    let repo_path = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_path).expect("repo dir should succeed");
+    std::fs::write(
+        repo_path.join("main.rs"),
+        "const TOKEN: &str = \"HELLO\";\n",
+    )
+    .expect("write should succeed");
+    ensure_git_repo_with_head(&repo_path);
+
+    let mut server = McpServerProcess::spawn(&repo_path);
+    let mut stdin = server.child.stdin.take().expect("stdin should be piped");
+    let stdout = server.child.stdout.take().expect("stdout should be piped");
+    let mut stdout = BufReader::new(stdout);
+
+    write_mcp_request(
+        &mut stdin,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "flashgrep-test", "version": "0.0.0" }
+            }
+        }),
+    );
+    stdin.flush().expect("initialize should flush");
+    let response = read_mcp_response(&mut stdout);
+    assert_eq!(response["id"], Value::from(1), "{response}");
+    assert_eq!(
+        response["result"]["serverInfo"]["name"],
+        Value::from("flashgrep-mcp"),
+        "{response}"
+    );
+
+    // Nothing has been written to the backend yet, so a managed daemon state
+    // file here can only come from the initialize handshake itself.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let state = loop {
+        if let Some(state) = try_managed_daemon_state(&repo_path) {
+            break state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "initialize should start the backend before the first tool call"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        state["addr"].as_str().is_some_and(|addr| !addr.is_empty()),
+        "{state}"
+    );
+
+    // The prewarmed backend must still serve a real query.
+    write_mcp_request(&mut stdin, search_request(2, "HELLO"));
+    stdin.flush().expect("search should flush");
+    let search = read_mcp_response(&mut stdout);
+    assert_eq!(search["id"], Value::from(2), "{search}");
+    assert_ne!(search["result"]["isError"], Value::Bool(true), "{search}");
 
     drop(stdin);
     server.wait_or_kill();
@@ -1251,10 +1324,14 @@ fn search_request(id: u64, pattern: &str) -> Value {
 }
 
 fn managed_daemon_state(repo_path: &Path) -> Value {
+    try_managed_daemon_state(repo_path).expect("managed daemon state should exist")
+}
+
+fn try_managed_daemon_state(repo_path: &Path) -> Option<Value> {
     let root = std::fs::canonicalize(repo_path).expect("repo should canonicalize");
     let state_path = root.join(".flashgrep-index-engine/daemon-state.json");
-    let bytes = std::fs::read(state_path).expect("managed daemon state should exist");
-    serde_json::from_slice(&bytes).expect("managed daemon state should decode")
+    let bytes = std::fs::read(state_path).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn shutdown_managed_daemon(repo_path: &Path) {

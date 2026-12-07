@@ -1178,10 +1178,66 @@ The interval is `2 ms` and the cold start drops with it:
 
 What is left of a cold start is the daemon's own work: binding, resolving the root once, and
 opening the base snapshot. The direct bridge split shows it (`connect` `15.8–25.5 ms`,
-`open` `13.0–17.4 ms`, ten samples). Hiding the rest behind the MCP client's own handshake
-would mean starting the bridge from `initialize` instead of on the first tool call, which is
-a change to the server's lifecycle rather than to this wait, so it is not in this round.
-`the_default_startup_poll_never_outlives_a_daemon_boot` fails if the interval climbs back.
+`open` `13.0–17.4 ms`, ten samples). That work now starts from the server's `main` rather
+than from the first tool call, so it runs while the client is still finishing its own startup
+and the MCP handshake. `the_default_startup_poll_never_outlives_a_daemon_boot` fails if the
+interval climbs back.
+
+### The backend boot hides behind the client's handshake, up to a threshold
+
+`mcp/server.js` calls `prewarmBackend()` from `main`, before the stdin read loop. It is the
+same `ensureBackend` path a tool call takes, so a call that arrives while the start is in
+flight joins that start instead of racing it, and `close` already waits for a pending start
+before shutting the child down. A failed start is dropped: `ensureBackend` clears
+`backendStart` in its `finally` block, so the first real tool call retries and reports the
+error itself.
+
+Whether this pays depends on how long the client waits between `initialize` and the first
+`tools/call`, because the handshake window has to be at least as long as the boot. Measured
+on this machine (load average 4, five cold runs per cell, daemon shut down before each run;
+`gap` is the pause between the `initialize` response and the first call):
+
+| corpus | gap | first call, backend spawned on demand | first call, backend prewarmed |
+| --- | ---: | ---: | ---: |
+| 1.85 MB | 0 ms | 47.4 ms | 51.3 ms |
+| 1.85 MB | 20 ms | 47.2 ms | 24.2 ms |
+| 1.85 MB | 40 ms | 46.1 ms | 16.9 ms |
+| 1.85 MB | 80 ms | 42.4 ms | 4.5 ms |
+| 1.85 MB | 160 ms | 44.0 ms | 4.6 ms |
+| 16.9 MB | 0 ms | 47.2 ms | 44.0 ms |
+| 16.9 MB | 20 ms | 45.6 ms | 18.2 ms |
+| 16.9 MB | 40 ms | 46.3 ms | 7.9 ms |
+| 16.9 MB | 80 ms | 46.1 ms | 5.0 ms |
+| 16.9 MB | 160 ms | 46.6 ms | 4.7 ms |
+
+Two readings of that table matter.
+
+The spawn-on-demand column is flat in `gap`, because the boot is charged to the tool call no
+matter when it arrives. The prewarmed column falls until it meets the warm call
+(`2.9–4.7 ms`), and it meets it at `80 ms` of gap. The knee is where the residual boot lands:
+`initialize` is answered `~60 ms` after the process is spawned, the backend is ready
+`~76–96 ms` after the same instant, so `20–40 ms` of boot still overflows the handshake. A
+synthetic client that calls a tool in the same tick as `initialize` gains nothing.
+
+The `~60 ms` of the handshake is node starting up and loading this file; the boot cannot start
+before `main` runs, so no further reordering inside the server can move it earlier. Shrinking
+the remaining overflow means shortening the boot itself (`connect` plus `open` above), not
+moving it again.
+
+Nothing on the response path regressed. `initialize` answers in `59–73 ms` with prewarming
+against `57–72 ms` without it, apart from one `95.6 ms` sample in the prewarmed 1.85 MB batch
+that was taken while the machine was momentarily busy; warm calls are `2.9–4.7 ms` on both
+sides. Starting the child from `main` is therefore not visible in the handshake.
+
+A real client does more than `initialize` in that window: it sends `notifications/initialized`,
+then `tools/list`, and then a model decides which tool to call. All of that lands in the gap
+column, which is why the prewarmed numbers are the ones a user sees.
+
+`mcp_initialize_prewarms_the_backend_before_the_first_tool_call` pins the mechanism: it sends
+only `initialize`, asserts a managed daemon state file appears with no tool call having been
+written, and then asserts a real search still succeeds on that prewarmed backend. Reverting
+`prewarmBackend()` fails it with "initialize should start the backend before the first tool
+call".
 
 `examples/daemon_search_report` reproduces every column: `restart_ensure_ms` and
 `restart_view` for the first, `restart_first_search_ms` and `restart_query_ms` for the
@@ -1233,3 +1289,11 @@ and `a_ready_repo_reports_its_probe_interval_and_a_growing_view_age` pin the pro
   warm answer (`0.23–2.72 ms` on the three corpora). This note measures it and shows that
   prewarming does not remove it, but does not bound how long the attach takes on a larger
   vocabulary than these corpora have.
+- Hiding the backend boot behind the handshake is not a bound on the cold first call. It is
+  a reordering that pays only when the client's own gap between `initialize` and its first
+  `tools/call` exceeds the remaining boot; a client that calls in the same tick still pays
+  it, and the table above measures that case at the same cost as before the change.
+- Prewarming starts a managed daemon for the server's default repository as soon as the
+  process runs, so a client that only ever calls `tools/list`, or that always passes
+  `repo_path`, warms a workspace it may never query. Nothing in the server detects that case,
+  and nothing here bounds how much that costs beyond one daemon for one root.
