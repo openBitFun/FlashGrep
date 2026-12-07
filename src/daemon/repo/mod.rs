@@ -39,7 +39,7 @@ mod maintenance;
 mod membership;
 mod observations;
 mod overlay;
-mod phases;
+pub(crate) mod phases;
 mod progress_state;
 mod query;
 mod status;

@@ -1000,13 +1000,53 @@ The MCP row needs one correction to what this note implied last round. The bridg
 open a connection per call: `serve_managed_stdio_bridge` opens one stream and pumps both
 directions through it, and the MCP server keeps that bridge for the workspace's lifetime.
 Warm calls are `12 ms` in both builds, which is the evidence — a per-call connection would
-have carried the `47 ms` with it. What the first call pays is the bridge's own start-up:
-`ManagedDaemonClient` pings the daemon on one connection, sends `open_repo` on a second, and
-the bridge then opens the stream it pumps. That is why the first call collapses and the
-rest do not move.
+have carried the `47 ms` with it.
 
-What is left of the MCP first call is `spawn` (~`6 ms`), one `open_repo` round trip
-(`~10 ms`) and node's IPC, none of it transport. The CLI rows are down to process start.
+The bridge's own start-up was the remaining suspect, and it used to open three streams: a
+ping, an `open_repo`, then the stream it pumps. It now opens one. `connect_stream` returns
+the single stream and the bridge sends `open_repo` on it before pumping, waiting for the
+response with `await_daemon_response` while forwarding any message that is not its reply.
+Starting a bridge is one connect plus the open it has to do anyway.
+
+That change is worth `~0.7 ms`, which is the honest number and not the `45 ms` the shape of
+the code suggested:
+
+| corpus | build | MCP first call | warm call |
+| --- | --- | ---: | ---: |
+| 1.85 MB | two/three streams | 43.9 ms | 10.6 ms |
+| 1.85 MB | one stream | 43.2 ms | 10.4 ms |
+| 16.9 MB | two/three streams | 44.1 ms | 10.8 ms |
+| 16.9 MB | one stream | 43.4 ms | 10.9 ms |
+
+Connections were already free after the poll fix: one connect is `0.11–0.29 ms`, so removing
+two of them removes under a millisecond. The change is right — the extra streams were dead
+weight — but the `45 ms` is not in transport, and the phase log says where it is. Driving
+`flashgrep mcp-bridge` directly, without node, on a warm daemon:
+
+```
+op=bridge total_us=28457 handshake_us=54 connect_us=18511 open_us=9862 pump_us=30
+```
+
+`connect_us` is `18.5 ms` for a connect that costs `0.2 ms`, because `connect_stream` calls
+`normalize_open_params`, which calls `resolve_repo_config`, which spawns `git rev-parse
+--show-toplevel` to widen a subdirectory to its worktree root. That spawn is `~10 ms` on
+this machine (`git rev-parse` itself is `0.00 s` in `time(1)`, so it is fork/exec plus
+dynamic linking, not git's work). The daemon then pays it again: every `open_repo` request
+re-resolves the same workspace. A raw request loop over one socket, with a `git` wrapper on
+`PATH` that logs each spawn:
+
+| request | wall | `git` spawns |
+| --- | ---: | ---: |
+| `open_repo` | 19.5–27.8 ms | 1 |
+| `open_repo` again | 19.5 ms | 1 |
+| `get_repo_status` | 0.1 ms | 0 |
+
+So the first MCP call is `5 ms` of process start plus **three** `git rev-parse` spawns for
+the same directory — one in the bridge's state-file lookup, one in the daemon's open for the
+bridge, one in the daemon's open for the forwarded client request — and roughly `7 ms` of
+node IPC and index work. Collapsing the streams was worth doing; collapsing the spawns is
+the change that would move the number, and it changes discovery caching or request
+deduplication rather than transport, so it is not in this round.
 
 `examples/daemon_search_report` reproduces every column: `restart_ensure_ms` and
 `restart_view` for the first, `restart_first_search_ms` and `restart_query_ms` for the
@@ -1014,7 +1054,8 @@ answer, `restart_ping_ms` for fresh connections, `overlap_query_ms` with
 `refreshing_samples` for the mid-walk case, `restart_probe_ms` for the walk alone, and
 `restart_settled_first_search_ms` for the same first answer after the walk landed.
 `FLASHGREP_PHASE_LOG=<path>` writes the per-request split above out of the daemon, whose
-stderr is detached when it is spawned. `warm_restart_serves_the_restored_view_and_then_settles`
+stderr is detached when it is spawned; the bridge writes the same format under `op=bridge`,
+so a reader can separate process start, connection, open and the pump. `warm_restart_serves_the_restored_view_and_then_settles`
 and `a_ready_repo_reports_its_probe_interval_and_a_growing_view_age` pin the protocol half.
 
 ## What this note does not prove

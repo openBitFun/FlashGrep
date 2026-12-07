@@ -2,6 +2,7 @@ use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
     io::Write,
+    net::TcpStream,
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
@@ -200,6 +201,34 @@ impl ManagedDaemonClient {
         }
     }
 
+    /// A stream to the daemon that owns `params`' storage, spawning one if nothing is
+    /// listening.
+    ///
+    /// The connect is the liveness check: a daemon that is gone cannot accept, and the
+    /// caller's first request reports the failure on the connection it already holds. This
+    /// exists for the bridge, which pumps a single stream for the life of its process and
+    /// would otherwise spend a ping and an `open_repo` on connections it throws away.
+    pub fn connect_stream(&self, params: &OpenRepoParams) -> Result<TcpStream> {
+        let params = normalize_open_params(params.clone())?;
+        let state_file = daemon_state_file_path_from_open(&params)?;
+        let lock_file = daemon_start_lock_file_path(&state_file);
+        let started = Instant::now();
+        loop {
+            if let Some(stream) = connect_from_state_file(&state_file) {
+                return Ok(stream);
+            }
+            if let Some(_guard) =
+                Self::try_acquire_startup_lock(&lock_file, MIN_STALE_STARTUP_LOCK_AGE)?
+            {
+                if let Some(stream) = connect_from_state_file(&state_file) {
+                    return Ok(stream);
+                }
+                self.spawn_daemon(&state_file)?;
+            }
+            self.wait_or_timeout(started, "connect")?;
+        }
+    }
+
     fn healthy_daemon_state(&self, state_file: &Path) -> Option<super::server::DaemonStateFile> {
         let state = read_state_file(state_file).ok()?;
         self.ensure_daemon_healthy(&state.addr).ok()?;
@@ -364,6 +393,16 @@ fn normalize_open_params(params: OpenRepoParams) -> Result<OpenRepoParams> {
         config: params.config,
         refresh: params.refresh,
     })
+}
+
+/// A connected stream if the state file names a daemon that accepts right now. A stale
+/// state file is not an error here: it means the daemon is gone and the caller may need to
+/// spawn one.
+fn connect_from_state_file(state_file: &Path) -> Option<TcpStream> {
+    let state = read_state_file(state_file).ok()?;
+    let stream = TcpStream::connect(&state.addr).ok()?;
+    let _ = stream.set_nodelay(true);
+    Some(stream)
 }
 
 #[cfg(test)]

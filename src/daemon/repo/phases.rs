@@ -33,7 +33,7 @@ fn log_path() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
-pub(super) struct PhaseMarks {
+pub(crate) struct PhaseMarks {
     enabled: bool,
     operation: &'static str,
     sequence: u64,
@@ -42,7 +42,7 @@ pub(super) struct PhaseMarks {
 }
 
 impl PhaseMarks {
-    pub(super) fn start(operation: &'static str) -> Self {
+    pub(crate) fn start(operation: &'static str) -> Self {
         let enabled = log_path().is_some();
         Self {
             enabled,
@@ -59,7 +59,7 @@ impl PhaseMarks {
 
     /// Time since the operation started, in microseconds, for a caller that wants to wrap
     /// work the marks do not cover.
-    pub(super) fn mark(&mut self, name: &'static str) {
+    pub(crate) fn mark(&mut self, name: &'static str) {
         if !self.enabled {
             return;
         }
@@ -67,7 +67,7 @@ impl PhaseMarks {
         self.marks.push((name, elapsed));
     }
 
-    pub(super) fn finish(self) {
+    pub(crate) fn finish(self) {
         if !self.enabled {
             return;
         }
