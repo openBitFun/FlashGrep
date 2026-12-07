@@ -127,6 +127,9 @@ pub struct RepoStatus {
     /// Only the next maintenance task of the same kind clears this one.
     pub last_maintenance_error: Option<String>,
     pub overlay: Option<WorkspaceOverlayStatus>,
+    /// How old the view behind this status is, in the terms the in-process facade reports
+    /// as `WorkspaceViewFreshness`. Absent until the repo has a base snapshot to serve.
+    pub view: Option<crate::daemon::protocol::RepoViewAge>,
 }
 
 #[derive(Debug, Clone)]

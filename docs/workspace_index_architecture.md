@@ -176,5 +176,6 @@ impl WorkspaceSnapshot {
 ## Current Limits
 
 - daemon runtime 已经按 `base + dirty catalog + published overlay` 工作；库层 `WorkspaceIndex` 仍是偏本地工具语义的按需 workspace facade。它按 `probe_interval` 复用已解析的视图，超期时服务旧视图并报 `ReadyDirty`、后台重建；`probe_interval = ZERO` 时每次查询同步对账。daemon 的 `ReadyClean/ReadyDirty` 相位、probe 节奏（无 watcher 100ms / 有 watcher 300s）不受影响。
+- 三条入口共用同一套 probe-interval 语义，并各自上报所答视图的状态：库层是 `WorkspaceViewState` + `WorkspaceViewFreshness`，daemon 是 `RepoStatus::view`（`RepoViewAge`：解析出的 `probe_interval_ms`、已发布视图年龄、是否有 probe 在飞），MCP 直接透传 daemon 的 `status`。从磁盘恢复的视图没有年龄可报，`view_age_ms` 在第一次 probe 落地前缺省。
 - dirty catalog 是轻量持久化状态；未发布 overlay 丢失依赖 startup rescan 恢复。
 - query 执行层仍是第一版实现，reader 查询与 verify 还有继续优化空间。

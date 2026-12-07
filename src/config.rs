@@ -79,9 +79,16 @@ impl CorpusMode {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum QueryFreshness {
+    /// Answer from the view the owner has published. This is the probe-interval
+    /// behaviour: the answer is at most one probe interval (plus one walk) old, and the
+    /// owner says how old it is — `ReadyDirty` with `view_age` from the daemon,
+    /// `WorkspaceViewState::ReadyDirty` from the in-process facade.
     #[default]
     Published,
+    /// Reconcile before answering, which is the same axis at a zero probe interval. Costs
+    /// whatever the walk costs, on the query.
     Reconciled,
+    /// Skip the index and scan the worktree.
     Filesystem,
 }
 

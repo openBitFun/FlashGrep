@@ -890,6 +890,76 @@ that goes through the filesystem moves `modified_at`; one that restores it delib
 can still deceive the diff, and `changed content with an unchanged stat` is what the
 note's soundness claims do not cover.
 
+### One schedule for all three entry points
+
+The interval is not a facade-only option. It is the same schedule on every path, and each
+path reports the state of the view it answered from rather than leaving the caller to
+infer it:
+
+- The library states it as `WorkspaceIndexOptions::probe_interval` and reports
+  `WorkspaceViewState::ReadyClean`/`ReadyDirty` plus `WorkspaceViewFreshness`.
+- The daemon states it as the maintenance worker's cadence — `300 s` while a filesystem
+  watcher is delivering events, `100 ms` poll fallback when it is not — and reports
+  `RepoStatus::view`, a `RepoViewAge` carrying the resolved `probe_interval_ms`, the age
+  of the published view, and whether a probe is in flight. A view restored from disk has
+  no age to report, so `view_age_ms` is absent until the first probe lands.
+- The MCP bridge is the daemon path and forwards `response.status` unchanged, so
+  `status.view` reaches the tool caller as is.
+- `QueryFreshness::Reconciled` is the zero-interval end of the same axis, on every path:
+  reconcile before answering.
+
+The daemon already behaved this way — `open_repo_locked` restores the persisted overlay,
+marks the probe owed, schedules it, and returns `ReadyDirty`, so the walk is never on the
+`open` path. What was missing was the report, and the measurements below are what the
+report made visible.
+
+### Warm start: does the walk actually leave the query path?
+
+Killing a daemon and restarting it against an existing index, then answering:
+
+| corpus | restart (`ensure`) | view at restart | first answer | warm p50 (p90) | first answer after the walk | steady query during a walk | walk alone, idle daemon |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1.85 MB, one shard | 450 ms | `300 s`, age 3 ms, `refreshing` | 38.4 ms | 0.25 (0.33) ms | 0.60 ms | 0.25 (0.31) ms, 20/20 refreshing | 34.4 ms |
+| 2.46 MB, two shards | 251 ms | `300 s`, age 3 ms, `refreshing` | 40.7 ms | 0.23 (0.31) ms | 1.02 ms | 0.27 (0.30) ms, 20/20 refreshing | 30.8 ms |
+| 16.9 MB, eight shards | 416 ms | `300 s`, age 4 ms, `refreshing` | 38.6 ms | 0.47 (0.58) ms | 0.88 ms | 0.49 (0.70) ms, 20/20 refreshing | 40.5 ms |
+
+Three things are being separated here.
+
+The restart returns before the walk. `view_age_ms` is a few milliseconds and
+`refreshing` is already true, so the overlay came off disk and the walk is owed, not paid;
+`ensure` itself is process spawn and snapshot open, and its spread (`251–450 ms`) is the
+machine, since the same three runs were taken minutes apart.
+
+A query does not wait for the walk in steady state. Touching one file on a running daemon
+so it owes a probe, then issuing twenty queries while `refreshing` is true, costs
+`0.25 / 0.27 / 0.49 ms` — identical to the quiet p50 above — and all twenty samples report
+`refreshing`, so they were answered mid-walk, not after it. The walk is
+`31–41 ms` of daemon work that no query touches.
+
+The first answer after a restart is not the walk either. It is `38–41 ms` on all three
+corpora, while the walk is `31/34` on the one-shard corpus and `41` on the eight-shard
+one: the cost does not scale with the 1296 files the big walk visits, so it is the
+one-time warm-up of the restored reader, paid once per process. The same query taken after
+the walk has landed is `0.6–1.0 ms`, and the second query after a restart is already
+`0.3–0.6 ms`, which is the same warm-up observed from the other side.
+
+So the walk is amortized: one `26–41 ms` background probe per restart, and the query path
+never pays it — not during a restart, not mid-walk. What the first answer after a restart
+still pays is a warm-up this note does not attribute; against the library's cold open
+(`2.3 / 2.9 / 13.9 ms`, where the eight-shard row is `11.3 ms` of `scan_repository`) a
+daemon warm start is not faster to first answer, and is not meant to be: it wins the
+amortized case, `0.23–0.47 ms` per query against a walk that a one-shot caller pays once
+per process.
+
+`examples/daemon_search_report` reproduces every column:
+`restart_ensure_ms` and `restart_view` for the first, `restart_first_search_ms` and
+`restart_query_ms` for the answer, `overlap_query_ms` with `refreshing_samples` for the
+mid-walk case, `restart_probe_ms` for the walk alone, and
+`restart_settled_first_search_ms` for the same first answer after the walk landed.
+`warm_restart_serves_the_restored_view_and_then_settles` and
+`a_ready_repo_reports_its_probe_interval_and_a_growing_view_age` pin the protocol
+half.
+
 ## What this note does not prove
 
 - No wall-clock bound is claimed or tested, only operation counts and procedures.
@@ -916,3 +986,10 @@ note's soundness claims do not cover.
   `B · (1 − e^{−u/B})` model of touched blocks is derived under a uniform hash and
   checked against three measurements; it is not a bound, and an adversarial key set
   could touch every block.
+- A view restored from disk carries no age, so the staleness bound above does not apply
+  to it until the first probe lands; `RepoStatus::view` reports `view_age_ms: None` and
+  `refreshing: true` for exactly that window, and a client that needs currency has to
+  wait for it or ask for `Reconciled`.
+- The `38–41 ms` first answer after a daemon restart is measured, not explained: this
+  note shows it is corpus-independent and therefore not the walk, and does not decompose
+  it further into reader open, page-cache warm-up and whatever else it contains.

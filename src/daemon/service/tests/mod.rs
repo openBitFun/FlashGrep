@@ -12,5 +12,6 @@ mod branch_switch;
 mod lifecycle;
 mod overlay;
 mod support;
+mod view_age;
 
 use support::*;

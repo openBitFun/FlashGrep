@@ -376,6 +376,116 @@ fn managed_client_can_open_without_ensuring_index() {
 }
 
 #[test]
+fn warm_restart_serves_the_restored_view_and_then_settles() {
+    if !supports_managed_daemon_tests() {
+        return;
+    }
+    let temp = tempdir().expect("temp dir should succeed");
+    let repo_path = temp.path().join("repo");
+    fs::create_dir_all(&repo_path).expect("repo dir should succeed");
+    fs::write(repo_path.join("main.rs"), "const NAME: &str = \"HELLO\";\n")
+        .expect("write should succeed");
+    ensure_git_repo_with_head(&repo_path);
+
+    let params = EnsureRepoParams {
+        repo_path: repo_path.clone(),
+        storage_root: None,
+        config: RepoConfig::default(),
+        refresh: Default::default(),
+    };
+    let managed = ManagedDaemonClient::new().with_daemon_program(env!("CARGO_BIN_EXE_flashgrep"));
+    let first = managed
+        .ensure_repo(params.clone())
+        .expect("first ensure should succeed");
+    let first_view = first.status.view.expect("a built repo has a view");
+    assert!(
+        matches!(first_view.probe_interval_ms, 100 | 300_000),
+        "the cadence is the watcher backstop or the poll fallback, got {}",
+        first_view.probe_interval_ms
+    );
+    DaemonClient::new(first.addr)
+        .send(flashgrep::daemon::protocol::Request::Shutdown)
+        .expect("shutdown should succeed");
+
+    // Second daemon on the same storage: the index is published, so the view comes off
+    // disk and the worktree walk is owed rather than paid before the first answer.
+    let restarted = managed
+        .ensure_repo(params.clone())
+        .expect("restart should succeed");
+    assert_eq!(restarted.indexed_docs, None);
+    let restarted_view = restarted.status.view.expect("a restored repo has a view");
+    if restarted_view.view_age_ms.is_none() {
+        assert!(
+            restarted_view.refreshing,
+            "a view with no age is a restored view whose probe is still owed"
+        );
+    }
+
+    let client = DaemonClient::new(restarted.addr.clone());
+    let search = |client: &DaemonClient| {
+        client
+            .search(SearchParams {
+                repo_id: restarted.repo_id.clone(),
+                query: QuerySpec {
+                    freshness: Default::default(),
+                    pattern: "HELLO".into(),
+                    patterns: Vec::new(),
+                    case_insensitive: false,
+                    multiline: false,
+                    dot_matches_new_line: false,
+                    fixed_strings: false,
+                    word_regexp: false,
+                    line_regexp: false,
+                    top_k_tokens: 6,
+                    max_count: None,
+                    global_max_results: None,
+                    search_mode: flashgrep::daemon::protocol::SearchModeConfig::CountOnly,
+                },
+                scope: PathScope::default(),
+            })
+            .expect("search should succeed")
+    };
+    match search(&client) {
+        flashgrep::daemon::protocol::Response::SearchCompleted {
+            backend, results, ..
+        } => {
+            assert!(
+                !matches!(
+                    backend,
+                    flashgrep::daemon::protocol::SearchBackend::ScanFallback
+                ),
+                "a warm start answers from the restored view, not a scan"
+            );
+            assert_eq!(results.matched_lines, 1);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    let settled = (0..400)
+        .find_map(|_| {
+            match client
+                .get_repo_status(restarted.repo_id.clone())
+                .expect("status should succeed")
+            {
+                flashgrep::daemon::protocol::Response::RepoStatus { status } => status
+                    .view
+                    .filter(|view| !view.refreshing && view.view_age_ms.is_some()),
+                other => panic!("unexpected response: {other:?}"),
+            }
+            .or_else(|| {
+                thread::sleep(std::time::Duration::from_millis(20));
+                None
+            })
+        })
+        .expect("the owed probe should land");
+    assert!(settled.probe_interval_ms > 0);
+
+    client
+        .send(flashgrep::daemon::protocol::Request::Shutdown)
+        .expect("shutdown should succeed");
+}
+
+#[test]
 fn cli_search_renders_scoped_live_results_and_reports_regex_errors() {
     let root = tempdir().unwrap();
     fs::create_dir(root.path().join("src")).unwrap();

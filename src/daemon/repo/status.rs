@@ -1,4 +1,4 @@
-use std::sync::atomic::Ordering;
+use std::{sync::atomic::Ordering, time::SystemTime};
 
 use crate::{
     daemon::convert,
@@ -9,6 +9,8 @@ use crate::{
 use super::{
     DirtyPathSet, DirtyStats, RepoPhase, RepoRuntime, RepoState, RepoStatus, RepoTaskStatus,
 };
+
+use crate::daemon::protocol::RepoViewAge;
 
 impl Default for RepoState {
     fn default() -> Self {
@@ -43,6 +45,10 @@ impl RepoRuntime {
             Err(poisoned) => poisoned.into_inner().clone(),
         };
         let overlay = self.workspace_overlay_status();
+        let view = state
+            .snapshot_key
+            .is_some()
+            .then(|| self.repo_view_age(state.last_probe_at));
         let base_advance_target_head = state
             .active_task_id
             .as_ref()
@@ -82,6 +88,7 @@ impl RepoRuntime {
             last_error: state.last_error,
             last_maintenance_error: state.last_maintenance_error,
             overlay,
+            view,
         };
         if matches!(
             status.phase,
@@ -91,6 +98,24 @@ impl RepoRuntime {
             apply_repo_status_dirty_fields(&mut status, self.dirty_catalog_stats());
         }
         status
+    }
+
+    /// How old the view behind a status is, and the cadence this repo probes at.
+    ///
+    /// A restored view has no age yet: the overlay came off disk and the reconcile that
+    /// would date it is queued, which is what `refreshing` reports. A view this daemon
+    /// resolved itself is dated by that reconcile.
+    fn repo_view_age(&self, last_probe_at: Option<SystemTime>) -> RepoViewAge {
+        RepoViewAge {
+            probe_interval_ms: self.workspace_probe_interval().as_millis() as u64,
+            view_age_ms: last_probe_at.map(|probed_at| {
+                SystemTime::now()
+                    .duration_since(probed_at)
+                    .unwrap_or_default()
+                    .as_millis() as u64
+            }),
+            refreshing: self.workspace_probe_pending(),
+        }
     }
 
     pub(super) fn emit_workspace_status_changed(&self) {
