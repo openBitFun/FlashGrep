@@ -29,8 +29,10 @@ use crate::{
 };
 
 use super::{
+    protocol::RepoConfig,
     rg_backend::{run_rg_glob, run_rg_search},
     service::ServiceNotificationEvent,
+    workspace_location::{ResolvedRepoConfig, WorkspaceDiscovery},
 };
 mod base;
 mod catalog;
@@ -251,6 +253,7 @@ pub struct GlobResponse {
 pub struct RepoManager {
     repos: Mutex<HashMap<String, Arc<RepoRuntime>>>,
     repo_open_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    discovery: WorkspaceDiscovery,
     next_task_id: AtomicU64,
     notifier: Arc<dyn Fn(ServiceNotificationEvent) + Send + Sync>,
 }
@@ -265,9 +268,21 @@ impl RepoManager {
         Self {
             repos: Mutex::new(HashMap::new()),
             repo_open_locks: Mutex::new(HashMap::new()),
+            discovery: WorkspaceDiscovery::default(),
             next_task_id: AtomicU64::new(0),
             notifier,
         }
+    }
+
+    /// Resolves a request's workspace, remembering the root per input path so a second
+    /// open does not pay another `git rev-parse` spawn.
+    pub(super) fn resolve_repo_config(
+        &self,
+        repo_path: PathBuf,
+        storage_root: Option<PathBuf>,
+        config: RepoConfig,
+    ) -> Result<ResolvedRepoConfig> {
+        self.discovery.resolve(repo_path, storage_root, config)
     }
 
     pub fn open_repo(&self, request: OpenRepoRequest) -> Result<RepoStatus> {

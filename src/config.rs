@@ -94,7 +94,9 @@ pub enum QueryFreshness {
 
 /// Git is an optional optimization. Filesystem mode never discovers a Git root
 /// or uses commit snapshots/membership, even inside an existing worktree.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum GitMode {
     #[default]

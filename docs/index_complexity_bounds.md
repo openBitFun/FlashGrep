@@ -1044,9 +1044,56 @@ re-resolves the same workspace. A raw request loop over one socket, with a `git`
 So the first MCP call is `5 ms` of process start plus **three** `git rev-parse` spawns for
 the same directory — one in the bridge's state-file lookup, one in the daemon's open for the
 bridge, one in the daemon's open for the forwarded client request — and roughly `7 ms` of
-node IPC and index work. Collapsing the streams was worth doing; collapsing the spawns is
-the change that would move the number, and it changes discovery caching or request
-deduplication rather than transport, so it is not in this round.
+node IPC and index work.
+
+### The daemon resolves a workspace once
+
+`RepoManager` now owns a `WorkspaceDiscovery` cache keyed by canonical input path and
+`git_mode`, so the daemon spawns Git at most once per directory it is asked about.
+`resolve_repo_config` is split around the one step that needs Git:
+`normalize_workspace_input` (canonicalize and reject a non-directory, cheap and repeated
+every request so a deleted directory still errors) and `resolve_workspace_root` (the spawn,
+cached). One-shot clients keep the uncached free function — a CLI process that lives for one
+request has nothing to cache.
+
+Repeated `open_repo` on one warm daemon, four requests per sample, three interleaved
+samples, with the daemon's pid checked against the binary under test before each sample:
+
+| build | open 1 | open 2 | open 3 | open 4 |
+| --- | ---: | ---: | ---: | ---: |
+| before | 11.4 ms | 10.5 ms | 10.5 ms | 10.3 ms |
+| after | 0.4 ms | 0.2 ms | 0.2 ms | 0.2 ms |
+
+`10.5 ms → 0.25 ms` per open request. Every MCP `search_code` call sends an `open_repo` for
+its `repo_path`, so this is not only start-up: warm calls were paying the spawn too.
+
+MCP `search_code` through node, three interleaved samples per row, medians:
+
+| corpus | build | first call after `initialize` | warm call |
+| --- | --- | ---: | ---: |
+| 1.85 MB | before | 51.4 ms | 12.2 ms |
+| 1.85 MB | after | 30.7 ms | 1.3 ms |
+| 16.9 MB | before | 52.8 ms | 13.8 ms |
+| 16.9 MB | after | 33.8 ms | 3.4 ms |
+
+Daemon restart and then the first MCP call, which pays the daemon's own boot before anything
+else, moves by one spawn rather than two because the fresh cache misses once:
+
+| corpus | build | first call after restart | first warm call |
+| --- | --- | ---: | ---: |
+| 1.85 MB | before | 169.1 ms | 12.1 ms |
+| 1.85 MB | after | 156.2 ms | 1.3 ms |
+| 16.9 MB | before | 168.6 ms | 14.4 ms |
+| 16.9 MB | after | 160.2 ms | 4.7 ms |
+
+The cache is not invalidated, and that is a deliberate bound rather than an oversight: a root
+only changes when a worktree appears above a directory that is already open, and expiring
+entries would put the spawn back at unpredictable intervals. Two requests for an uncached
+path can both discover it; the answer is a pure function of the path, so both store the same
+root. Three unit tests pin it — a repeated open discovers once, the key includes the path and
+`git_mode`, and the one-shot resolver ignores the cache — and
+`a_repeated_open_reuses_the_discovered_root` fails if a future change reintroduces a spawn
+per open.
 
 `examples/daemon_search_report` reproduces every column: `restart_ensure_ms` and
 `restart_view` for the first, `restart_first_search_ms` and `restart_query_ms` for the
@@ -1066,6 +1113,8 @@ and `a_ready_repo_reports_its_probe_interval_and_a_growing_view_age` pin the pro
   asynchronously, so a burst of ingests can exceed it until the merge lands.
 - `S` has no lower bound beyond the per-document framing: a compressible corpus
   can make `S` arbitrarily small relative to its byte length.
+- The daemon's workspace-discovery cache is unbounded in the number of distinct input
+  paths it has seen, one canonical path per entry, and it is never invalidated.
 - The workspace asymptotics treat the shard cap `16` and the merge policy's
   `max_segments` as constants. Raising either raises the coefficient, not the
   growth class, but it does raise it linearly.
