@@ -6,6 +6,7 @@ use crate::{
     worktree_diff::IndexWorktreeDiff, QueryConfig,
 };
 
+mod diff;
 mod freshness;
 mod git;
 mod snapshot;

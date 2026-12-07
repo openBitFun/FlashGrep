@@ -1,5 +1,6 @@
 mod base;
 mod freshness;
+mod overlay_cache;
 mod runtime;
 mod search;
 
@@ -25,6 +26,7 @@ use crate::{
     TokenizerMode,
 };
 
+use self::overlay_cache::OverlayCache;
 use self::runtime::{
     build_overlay_snapshot_state, diff_against_base_snapshot, merge_search_results,
     reconcile_dirty_paths_against_current_diff, scan_text_repository_files,
@@ -264,7 +266,8 @@ impl WorkspaceIndex {
             Ok(base_snapshot) => {
                 let dirty = self.diff_against_worktree()?;
                 let search_view = self.workspace_search_view()?;
-                let overlay_snapshot = self.materialize_overlay_snapshot_for_diff(&dirty)?;
+                let overlay_snapshot =
+                    self.materialize_overlay_snapshot_for_diff(&base_snapshot, &dirty)?;
                 search_workspace_view(
                     &search_view,
                     &base_snapshot,
@@ -294,7 +297,7 @@ impl WorkspaceIndex {
         let diff_elapsed = diff_started.elapsed();
 
         let overlay_started = Instant::now();
-        let overlay_snapshot = self.materialize_overlay_snapshot_for_diff(&diff)?;
+        let overlay_snapshot = self.materialize_overlay_snapshot_for_diff(&base_snapshot, &diff)?;
         let overlay_elapsed = overlay_started.elapsed();
 
         let workspace_snapshot = search_view
@@ -377,7 +380,8 @@ impl WorkspaceIndex {
         };
         let dirty = self.diff_against_worktree()?;
         let base_snapshot_key = self.current_base_snapshot_key()?;
-        let overlay_snapshot = self.materialize_overlay_snapshot_for_diff(&dirty)?;
+        let overlay_snapshot =
+            self.materialize_overlay_snapshot_for_diff(&base_snapshot, &dirty)?;
         Ok(WorkspaceSnapshot {
             build_config: self.inner.options.build_config.clone(),
             base_snapshot_key,
@@ -464,15 +468,27 @@ impl WorkspaceIndex {
 
     fn materialize_overlay_snapshot_for_diff(
         &self,
+        base_snapshot: &IndexSnapshotReader,
         dirty: &IndexWorktreeDiff,
     ) -> Result<Option<IndexSnapshotReader>> {
         if dirty.is_empty() {
             return Ok(None);
         }
-        let overlay_state =
+        // Resolving the dirty documents is what makes the overlay reproducible from its
+        // inputs: the state carries their content hashes, so the stamp below changes
+        // whenever a dirty file's bytes do, even when the dirty path set does not.
+        let state =
             build_overlay_snapshot_state(&self.repo_id(), &self.inner.options.build_config, dirty)?;
-        self.materialize_overlay_snapshot_reader(&overlay_state)
-            .map(Some)
+        let index_root = &self.inner.options.build_config.storage_root;
+        let base_manifest_id = &base_snapshot.manifest().manifest_id.0;
+        let stamp = state.stamp();
+        let cache = OverlayCache::global();
+        if let Some(overlay) = cache.lookup(index_root, base_manifest_id, stamp) {
+            return Ok(Some(overlay));
+        }
+        let overlay = self.materialize_overlay_snapshot_reader(&state)?;
+        cache.store(index_root, base_manifest_id, stamp, overlay.clone());
+        Ok(Some(overlay))
     }
 }
 

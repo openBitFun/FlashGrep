@@ -809,13 +809,64 @@ against `0.40 ms` over a socket. What the in-process entry point adds is not the
 and not the open — it is the consistency work: a worktree diff plus an overlay build,
 `6.9 / 8.5 / 41.6 ms`, which the daemon runs out of band in its dirty-catalog probe and
 pays once per publication instead of once per query. The same path's cold open, for
-reference, is `7.2 / 26.4 / 41.1 ms`.
+reference, was `7.2 / 26.4 / 41.1 ms` in that session.
+
+These are the numbers before this round's change to that consistency work; the
+subsection below is the same table after it.
 
 The lesson for the bounds is that lemma 6's operation count is not where the entry
 points diverge: a query that re-derives worktree consistency per call costs what the
 diff costs, and no layout choice moves that term. `examples/daemon_search_report`
 reproduces the daemon column, `examples/workspace_phase_report` the phase split, and
 `examples/vocabulary_report` the index-only medians the table above cross-checks.
+
+### The consistency work does not have to re-read the tree
+
+Moving that diff to a background probe would change what the in-process entry point
+promises: `workspace_snapshot_freezes_materialized_overlay_snapshot` pins a query that
+lands after `WorkspaceIndex::snapshot()` having seen the edit made in between, so the
+facade has to reconcile per query. The daemon can serve a cached view because it
+publishes out of band and reports `ReadyDirty`; the in-process facade has no such state
+to report. What that work was spending, though, was not the walk:
+
+- The diff read **every file in the repository** and compared a `crc32` of its contents
+  against the snapshot, to answer a question the snapshot's own metadata already
+  answers. A snapshot records `size` and `modified_at` per path, and the scan reports
+  both, so a file whose stat still matches cannot have changed: its recorded hash is
+  taken as current and the file is never opened. Only files whose stat moved are read
+  and compared by content, which is what keeps a `touch` from looking like an edit.
+  Snapshots built from git objects record no modification time, so their files always
+  fall through to the content hash.
+- The overlay was cleared and republished on every query, even when the dirty set and
+  the dirty documents' content were identical to the previous query's. The state the
+  publish is built from carries each document's `content_hash`, so it can be stamped:
+  `OverlayCache` reuses the materialized reader when the base publication and the stamp
+  both match, and replaces the entry otherwise. Stamping the resolved documents rather
+  than the dirty path set is what makes this sound — a new file rewritten in place keeps
+  the same path set and must not reuse the old overlay, and
+  `a_repeat_query_reuses_the_materialized_overlay` pins both halves.
+
+A/B in one session on identical corpus state, stashing the change, means over 20 samples
+and medians over 40 per pattern:
+
+| corpus | index-only p50 before → after | cold open + search before → after | phase total before → after | worktree diff before → after | overlay build before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1.85 MB, one shard | 4.09 → **1.85 ms** | 6.25 → **2.96 ms** | 7.93 → **2.29 ms** | 5.23 → **1.68 ms** | 1.88 → **0.03 ms** |
+| 2.46 MB, two shards | 6.10 → **2.43 ms** | 7.60 → **3.64 ms** | 9.03 → **2.94 ms** | 6.01 → **1.99 ms** | 1.89 → **0.03 ms** |
+| 16.9 MB, eight shards | 32.01 → **13.14 ms** | 40.43 → **15.25 ms** | 43.17 → **13.66 ms** | 38.26 → **11.11 ms** | 1.94 → **0.03 ms** |
+
+What is left on the eight-shard corpus is the walk itself: `11.1 ms` of `13.7 ms` is
+`scan_repository` visiting 1296 files, which no cache keyed on file content can remove,
+because the walk is what proves the content did not move. That is the term the daemon
+avoids by probing out of band rather than per query, and it is why the daemon answers in
+`0.40 ms` where the facade now answers in `13 ms`: the facade is buying a stronger
+answer, not spending it.
+
+The stat contract is the same one a build system or `git status` relies on: content that
+changes without moving `size` or `modified_at` is reported as unchanged. Every writer
+that goes through the filesystem moves `modified_at`; one that restores it deliberately
+can still deceive the diff, and `changed content with an unchanged stat` is what the
+note's soundness claims do not cover.
 
 ## What this note does not prove
 
@@ -832,6 +883,9 @@ reproduces the daemon column, `examples/workspace_phase_report` the phase split,
   a cost property, and is proven by the tokenizer property tests, not here.
 - Nothing here bounds `S` from below, so the theorem says nothing about
   compression ratios.
+- The worktree diff decides content only for files whose size or modification time
+  moved, so content rewritten with both restored is reported as unchanged. The index
+  bounds are unaffected; the freshness claim is, and nothing here tests for that case.
 - The vocabulary bounds *storage*, not the bytes a rebuild writes. Lemma 9's
   `B · (1 − e^{−u/B})` model of touched blocks is derived under a uniform hash and
   checked against three measurements; it is not a bound, and an adversarial key set
