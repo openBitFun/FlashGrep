@@ -281,11 +281,17 @@ class McpServer {
   // of onto the user-visible first query. Failures are dropped on purpose:
   // `ensureBackend` clears `backendStart` in its finally block, so the first
   // real tool call retries and reports the error itself.
+  //
+  // The start is deferred by one turn of the event loop: forking the child costs
+  // a few milliseconds, and while a request is already waiting on stdin those
+  // milliseconds must not be added to its answer.
   prewarmBackend() {
     if (this.closed || this.backend || this.backendStart) {
       return;
     }
-    this.ensureBackend().catch(() => {});
+    setImmediate(() => {
+      this.ensureBackend().catch(() => {});
+    });
   }
 
   async ensureBackend() {
