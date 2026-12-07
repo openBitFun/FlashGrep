@@ -1,11 +1,4 @@
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
-    },
-};
+use std::path::{Path, PathBuf};
 
 use crate::{
     config::{BuildConfig, CorpusMode, GitMode, TokenizerMode},
@@ -34,8 +27,7 @@ impl ResolvedRepoConfig {
     }
 }
 
-/// Resolves a workspace for one request, uncached. One-shot clients use this; the daemon
-/// uses [`WorkspaceDiscovery`], which remembers the answer per input path.
+/// Resolves a workspace for one request.
 pub(super) fn resolve_repo_config(
     repo_path: PathBuf,
     storage_root: Option<PathBuf>,
@@ -46,64 +38,8 @@ pub(super) fn resolve_repo_config(
     assemble_resolved(root, storage_root, config)
 }
 
-/// Workspace roots per input path, for the lifetime of the daemon.
-///
-/// Resolving a root spawns `git rev-parse --show-toplevel`, which costs a fork/exec —
-/// `~10 ms` on macOS, measured — for an answer that only changes when a worktree is
-/// created above the directory or the directory itself moves. Every `open_repo` paid it
-/// again: the bridge resolves a root to find the daemon's state file, then the daemon
-/// resolves it for the open the bridge asks for, then again for the open the client
-/// forwards. The daemon remembers the first answer instead.
-///
-/// The cache is deliberately not invalidated. A directory that becomes a Git worktree
-/// after it was opened keeps its old root until a new daemon resolves it; the alternative
-/// is expiring entries and paying the spawn again at unpredictable intervals.
-#[derive(Debug, Default)]
-pub(super) struct WorkspaceDiscovery {
-    roots: Mutex<HashMap<(PathBuf, GitMode), PathBuf>>,
-    discoveries: AtomicU64,
-}
-
-impl WorkspaceDiscovery {
-    pub(super) fn resolve(
-        &self,
-        repo_path: PathBuf,
-        storage_root: Option<PathBuf>,
-        config: RepoConfig,
-    ) -> Result<ResolvedRepoConfig> {
-        let input = normalize_workspace_input(&repo_path)?;
-        let root = self.root_of(input, config.git_mode)?;
-        assemble_resolved(root, storage_root, config)
-    }
-
-    fn root_of(&self, input: PathBuf, git_mode: GitMode) -> Result<PathBuf> {
-        let key = (input, git_mode);
-        if let Some(root) = self.lock().get(&key) {
-            return Ok(root.clone());
-        }
-        let root = resolve_workspace_root(&key.0, git_mode)?;
-        self.discoveries.fetch_add(1, Ordering::Relaxed);
-        // Two requests for a path that is not cached yet can both discover it. The answer
-        // is a pure function of the path, so the loser just stores the same root.
-        self.lock().insert(key, root.clone());
-        Ok(root)
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(PathBuf, GitMode), PathBuf>> {
-        // A poisoned mutex here only means another request panicked after a pure lookup.
-        self.roots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    #[cfg(test)]
-    fn discoveries(&self) -> u64 {
-        self.discoveries.load(Ordering::Relaxed)
-    }
-}
-
-/// Canonicalizes and validates the input before anything cached is keyed on it, so a
-/// deleted directory reports the same error on every request instead of a stale root.
+/// Canonicalizes and validates the input before it names anything, so a deleted directory
+/// reports the same error on every request instead of a stale root.
 pub(super) fn normalize_workspace_input(input_path: &Path) -> Result<PathBuf> {
     let input = normalize_existing_path(input_path)?;
     if !input.is_dir() {
@@ -140,43 +76,28 @@ fn assemble_resolved(
     })
 }
 
-/// The only step that needs Git: widens an already normalized directory to its worktree
-/// root. `input` must be canonical.
+/// Widens an already normalized directory to its worktree root. `input` must be canonical.
+///
+/// `git rev-parse --show-toplevel` answers "the nearest ancestor that holds a `.git`", which is
+/// a walk of `stat` calls rather than a question that needs a process. `located_workspace` in
+/// the client already relies on that equality to find the daemon's state file, so resolving it
+/// here the same way keeps the two answers from disagreeing, and takes a fork/exec off the
+/// first open of every daemon — `~10 ms` on macOS.
 fn resolve_workspace_root(input: &Path, git_mode: GitMode) -> Result<PathBuf> {
     if git_mode == GitMode::Filesystem {
         return Ok(input.to_path_buf());
     }
-    // A bare repository is Git's object database, not a source worktree.
-    // Keep rejecting that accidental target without requiring Git for
-    // ordinary directories or repositories that have not made a commit.
+    // A bare repository is Git's object database, not a source worktree. Its root holds `HEAD`
+    // and `objects/` directly and a worktree root never does, so the shape is the whole test.
     if input.join("HEAD").is_file() && input.join("objects").is_dir() {
-        let bare = crate::process::command("git")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .arg("-C")
-            .arg(input)
-            .args(["rev-parse", "--is-bare-repository"])
-            .output();
-        if bare.is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"true")) {
-            return Err(AppError::Protocol(
-                "a bare Git repository has no workspace files".into(),
-            ));
-        }
+        return Err(AppError::Protocol(
+            "a bare Git repository has no workspace files".into(),
+        ));
     }
-    let git = crate::process::command("git")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(input)
-        .args(["rev-parse", "--show-toplevel"])
-        .output();
-    match git {
-        Ok(output) if output.status.success() => {
-            // Trim only Git's line terminator, preserving spaces in paths.
-            let path = String::from_utf8(output.stdout)
-                .map_err(|_| AppError::Protocol("Git worktree path is not UTF-8".into()))?;
-            Ok(std::fs::canonicalize(path.trim_end_matches(['\r', '\n']))?)
-        }
-        _ => Ok(input.to_path_buf()),
-    }
+    Ok(input
+        .ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .map_or_else(|| input.to_path_buf(), Path::to_path_buf))
 }
 
 fn tokenizer_mode(value: TokenizerModeConfig) -> TokenizerMode {
@@ -197,7 +118,7 @@ fn corpus_mode(value: CorpusModeConfig) -> CorpusMode {
 mod tests {
     use std::fs;
 
-    use super::{resolve_repo_config, RepoConfig, WorkspaceDiscovery};
+    use super::{resolve_repo_config, RepoConfig};
     use crate::config::GitMode;
     use crate::daemon::protocol::{CorpusModeConfig, TokenizerModeConfig};
 
@@ -228,62 +149,49 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_open_reuses_the_discovered_root() {
-        let dir = unique_dir("repeat");
-        let discovery = WorkspaceDiscovery::default();
-
-        let first = discovery
-            .resolve(dir.clone(), None, config(GitMode::Auto))
-            .expect("first resolve");
-        let second = discovery
-            .resolve(dir.clone(), None, config(GitMode::Auto))
-            .expect("second resolve");
-
-        assert_eq!(first.workspace.root, second.workspace.root);
-        assert_eq!(
-            discovery.discoveries(),
-            1,
-            "the daemon must spawn Git once per input path, not once per open"
-        );
-        fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn the_cache_is_keyed_by_input_path_and_git_mode() {
-        let dir = unique_dir("keyed");
-        let nested = dir.join("nested");
+    fn a_nested_directory_resolves_to_the_nearest_worktree_root() {
+        let dir = unique_dir("nested-root");
+        let root = dir.join("repo");
+        let nested = root.join("crates").join("inner").join("src");
+        fs::create_dir_all(root.join(".git")).expect("fake worktree");
         fs::create_dir_all(&nested).expect("nested dir");
-        let discovery = WorkspaceDiscovery::default();
 
-        discovery
-            .resolve(dir.clone(), None, config(GitMode::Auto))
-            .expect("resolve parent");
-        discovery
-            .resolve(nested.clone(), None, config(GitMode::Auto))
-            .expect("resolve nested");
-        discovery
-            .resolve(dir.clone(), None, config(GitMode::Filesystem))
-            .expect("resolve filesystem mode");
+        let resolved = resolve_repo_config(nested, None, config(GitMode::Auto))
+            .expect("resolve nested directory");
 
         assert_eq!(
-            discovery.discoveries(),
-            3,
-            "input path and git mode are both part of the key, so all three requests miss"
+            resolved.workspace.root,
+            fs::canonicalize(&root).expect("canonical")
         );
         fs::remove_dir_all(dir).ok();
     }
 
     #[test]
-    fn an_uncached_resolve_does_not_consult_the_cache() {
-        let dir = unique_dir("uncached");
+    fn a_directory_without_a_worktree_root_is_its_own_root() {
+        let dir = unique_dir("no-root");
+        let plain = dir.join("plain");
+        fs::create_dir_all(&plain).expect("plain dir");
 
-        let one_shot = resolve_repo_config(dir.clone(), None, config(GitMode::Auto))
-            .expect("one-shot resolve");
-        let cached = WorkspaceDiscovery::default()
-            .resolve(dir.clone(), None, config(GitMode::Auto))
-            .expect("cached resolve");
+        let resolved = resolve_repo_config(plain.clone(), None, config(GitMode::Auto))
+            .expect("resolve plain directory");
 
-        assert_eq!(one_shot.workspace.root, cached.workspace.root);
+        assert_eq!(
+            resolved.workspace.root,
+            fs::canonicalize(&plain).expect("canonical")
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_bare_repository_is_rejected_without_git() {
+        let dir = unique_dir("bare");
+        fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        fs::create_dir_all(dir.join("objects")).expect("objects");
+
+        let error = resolve_repo_config(dir.clone(), None, config(GitMode::Auto))
+            .expect_err("a bare repository has no workspace files");
+
+        assert!(error.to_string().contains("bare Git repository"));
         fs::remove_dir_all(dir).ok();
     }
 }

@@ -104,9 +104,8 @@ impl ManagedDaemonClient {
     }
 
     pub fn ensure_repo(&self, params: EnsureRepoParams) -> Result<EnsuredRepo> {
-        // A daemon that already serves this workspace can resolve the request from its own
-        // cache, so nothing here has to spawn Git. `located_workspace` finds it with stat()
-        // calls; only starting a daemon needs the root that Git names.
+        // Nothing on this path needs Git: `located_workspace` finds the root with `stat`
+        // calls, and the daemon resolves its own copy of it the same way.
         let located = located_workspace(
             &params.repo_path,
             params.storage_root.as_deref(),

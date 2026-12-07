@@ -1095,6 +1095,37 @@ root. Three unit tests pin it — a repeated open discovers once, the key includ
 `a_repeated_open_reuses_the_discovered_root` fails if a future change reintroduces a spawn
 per open.
 
+### The walk replaced the cache, and the spawn
+
+The cache above amortized a `fork/exec` that turned out not to be necessary: `git rev-parse
+--show-toplevel` answers "the nearest ancestor that holds a `.git`", which is a walk of `stat`
+calls, and the client's `located_workspace` had been relying on that equality for its own
+state-file lookup all along. `resolve_workspace_root` now walks instead of spawning, so the
+cache had nothing left to amortize and was removed with it: `RepoManager` resolves on every
+request, the answer is never stale, and the unbounded map and its documented non-invalidation
+are gone. The bare-repository rejection is now the shape test only (`HEAD` is a file and
+`objects/` is a directory at the input root, which a worktree root never has) rather than a
+second spawn to confirm it.
+
+Cold first call through the bridge, `FLASHGREP_PHASE_LOG`, six starts per cell on a machine at
+load 4–10, outliers from a rebuild and a load spike dropped:
+
+| corpus | `first_call` before | after | `open_us` before | after |
+| --- | --- | --- | --- | --- |
+| 1.85 MB / 162 files | `29.2–30.7 ms` | `18.5–20.1 ms` | `13.0–13.5 ms` | `3.0–5.4 ms` |
+| 16.9 MB / 1296 files | `30.1–39.0 ms` | `20.9–21.6 ms` | `15.6–23.5 ms` | `5.6–6.1 ms` |
+
+`open_us` is now what the same open costs with `--no-git` (`3.3 ms`), which is the whole claim:
+no root resolution on any path spawns Git. Against the start of this exercise - `40.4–44.3 ms`
+and `38.4–48.1 ms` for the first call - the cold call is roughly half, and what remains is
+process start (`~7 ms` for a `serve` binary that binds and writes its state file), the index
+attach inside `open`, and node's own boot, none of which a root walk can touch.
+
+Three unit tests moved with the change: a nested directory resolves to its nearest worktree
+root, a directory with no `.git` above it is its own root, and a bare repository is rejected
+without spawning anything. The two cache tests and the one-shot-ignores-the-cache test are
+gone with the cache.
+
 ### Clients find a running daemon without Git too
 
 Caching the daemon's resolution left the client half: `ManagedDaemonClient` resolved the
@@ -1322,9 +1353,10 @@ load 4–10, one outlier from a rebuild dropped:
 
 The control is the same corpus searched with `--no-git`, where `resolve_workspace_root` never
 runs Git: `connect_us` there is `6.9–7.4 ms`. The connect now matches it, which is the whole
-claim - the remaining Git spawn on this path is the daemon's, inside `open_us` (`13.0–23.5 ms`
-against `3.3 ms` for the same open with `--no-git`), and it belongs to the daemon's own
-resolution, not to a duplicate.
+claim - the only Git spawn left on this path was the daemon's own, inside `open_us`
+(`13.0–23.5 ms` against `3.3 ms` for the same open with `--no-git`), and the daemon stopped
+spawning Git for a root as well; see "The walk replaced the cache, and the spawn" above, where
+`open_us` falls to `3.0–6.1 ms` and the cold call to `18.5–21.6 ms`.
 
 Validating the input moved with it. `located_workspace` now canonicalizes through
 `normalize_workspace_input`, the function the resolver itself uses, so a `--repo` that names a
@@ -1373,12 +1405,11 @@ that a spawned daemon answers and can be shut down; it has no count of its own.
   asynchronously, so a burst of ingests can exceed it until the merge lands.
 - `S` has no lower bound beyond the per-document framing: a compressible corpus
   can make `S` arbitrarily small relative to its byte length.
-- The daemon's workspace-discovery cache is unbounded in the number of distinct input
-  paths it has seen, one canonical path per entry, and it is never invalidated.
-- A client's `stat` walk assumes a workspace root is the nearest ancestor with `.git`, which
-  matches `git rev-parse --show-toplevel` for ordinary worktrees and submodules but not for a
-  `GIT_DIR`/`GIT_WORK_TREE` override. In that case the walk finds no state file, and the
-  client falls back to resolving with Git and starting a daemon there.
+- A `stat` walk assumes a workspace root is the nearest ancestor with `.git`, which matches
+  `git rev-parse --show-toplevel` for ordinary worktrees and submodules but not for a
+  `GIT_DIR`/`GIT_WORK_TREE` override. Neither the client nor the daemon spawns Git to find a
+  root any more, so such an override is not honoured at all: the walk is the definition, and
+  nothing here tests a workspace that depends on one.
 - The workspace asymptotics treat the shard cap `16` and the merge policy's
   `max_segments` as constants. Raising either raises the coefficient, not the
   growth class, but it does raise it linearly.
