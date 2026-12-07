@@ -1095,6 +1095,53 @@ root. Three unit tests pin it — a repeated open discovers once, the key includ
 `a_repeated_open_reuses_the_discovered_root` fails if a future change reintroduces a spawn
 per open.
 
+### Clients find a running daemon without Git too
+
+Caching the daemon's resolution left the client half: `ManagedDaemonClient` resolved the
+root before it could know where the state file was, and `daemon_state_file_path_from_open`
+normalized the already normalized params again, so starting the bridge cost two spawns
+before it sent a single request.
+
+Both are gone. `located_workspace` names the state file with `stat` calls: a daemon writes
+it into the storage root of the workspace it serves, that root is the nearest worktree above
+the input, and filesystem mode never widens. Two shortcuts fall out — an explicit
+`storage_root` names the file outright, and no walk is needed at all. The client then sends
+the root it found, so the daemon resolves the request to the same workspace the state file
+belongs to.
+
+| step | before | after |
+| --- | --- | --- |
+| bridge `connect` phase, daemon serving | 18.7–21.1 ms | 0.28–0.30 ms |
+| `git` spawns per warm MCP call | 2 | 0 |
+| `git` spawns per call that starts the daemon | 3 | 2 |
+
+MCP `search_code` through node, interleaved samples, daemon already serving the workspace:
+
+| corpus | build | first call after `initialize` | warm call |
+| --- | --- | ---: | ---: |
+| 1.85 MB | before | 24.6–27.0 ms | 1.1–1.5 ms |
+| 1.85 MB | after | 7.2–8.5 ms | 1.0–1.3 ms |
+| 16.9 MB | before | 28.4–31.2 ms | 3.3–4.4 ms |
+| 16.9 MB | after | 9.6–12.5 ms | 3.2–5.9 ms |
+
+And when no daemon is running, the bridge starts one, so the daemon's own boot dominates and
+the saving is the spawn the cold path no longer repeats:
+
+| corpus | build | first call after `initialize` | warm call |
+| --- | --- | ---: | ---: |
+| 1.85 MB | before | 144.9–149.6 ms | 1.1–1.2 ms |
+| 1.85 MB | after | 133.8–143.4 ms | 1.1–1.6 ms |
+| 16.9 MB | before | 151.7–157.8 ms | 4.1–5.8 ms |
+| 16.9 MB | after | 143.9–148.2 ms | 4.4–4.7 ms |
+
+The remaining spawn on a cold path is deliberate: a daemon has to write its state file at the
+root that every other client will look for, and only Git names that root. Everything after
+the first daemon start is stat calls.
+
+`managed_subdirectory_request_reuses_the_root_daemon` pins the contract that matters: an
+ensure from `repo/src` reaches the same daemon and returns the same `repo_id` as an ensure
+from `repo`, and leaves no storage root behind in the subdirectory.
+
 `examples/daemon_search_report` reproduces every column: `restart_ensure_ms` and
 `restart_view` for the first, `restart_first_search_ms` and `restart_query_ms` for the
 answer, `restart_ping_ms` for fresh connections, `overlap_query_ms` with
@@ -1115,6 +1162,10 @@ and `a_ready_repo_reports_its_probe_interval_and_a_growing_view_age` pin the pro
   can make `S` arbitrarily small relative to its byte length.
 - The daemon's workspace-discovery cache is unbounded in the number of distinct input
   paths it has seen, one canonical path per entry, and it is never invalidated.
+- A client's `stat` walk assumes a workspace root is the nearest ancestor with `.git`, which
+  matches `git rev-parse --show-toplevel` for ordinary worktrees and submodules but not for a
+  `GIT_DIR`/`GIT_WORK_TREE` override. In that case the walk finds no state file, and the
+  client falls back to resolving with Git and starting a daemon there.
 - The workspace asymptotics treat the shard cap `16` and the merge policy's
   `max_segments` as constants. Raising either raises the coefficient, not the
   growth class, but it does raise it linearly.

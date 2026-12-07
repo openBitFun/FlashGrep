@@ -39,8 +39,8 @@ pub fn serve_managed_stdio_bridge(repo: OpenRepoParams) -> Result<()> {
     // One connection for the whole bridge. The open below travels on the same stream the
     // requests are pumped through, so starting a bridge costs one connect plus the open it
     // has to do anyway, rather than a ping and an open on connections it then throws away.
-    let stream = match ManagedDaemonClient::new().connect_stream(&repo) {
-        Ok(stream) => stream,
+    let (stream, repo) = match ManagedDaemonClient::new().connect_stream(&repo) {
+        Ok(connected) => connected,
         Err(error) => return serve_failed_bridge(&mut stdin_reader, error),
     };
     phases.mark("connect");

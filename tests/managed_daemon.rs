@@ -271,6 +271,58 @@ fn managed_state_file_uses_git_root_for_repo_subdirectory() {
 }
 
 #[test]
+fn managed_subdirectory_request_reuses_the_root_daemon() {
+    if !supports_managed_daemon_tests() {
+        return;
+    }
+    let temp = tempdir().expect("temp dir should succeed");
+    let repo_path = temp.path().join("repo");
+    let src_path = repo_path.join("src");
+    fs::create_dir_all(&src_path).expect("repo dir should succeed");
+    fs::write(
+        src_path.join("lib.rs"),
+        "pub const NAME: &str = \"SUBDIR\";\n",
+    )
+    .expect("write should succeed");
+    ensure_git_repo_with_head(&repo_path);
+
+    let managed = ManagedDaemonClient::new().with_daemon_program(env!("CARGO_BIN_EXE_flashgrep"));
+    let root = managed
+        .ensure_repo(EnsureRepoParams {
+            repo_path: repo_path.clone(),
+            storage_root: None,
+            config: RepoConfig::default(),
+            refresh: Default::default(),
+        })
+        .expect("root ensure should succeed");
+    let subdir = managed
+        .ensure_repo(EnsureRepoParams {
+            repo_path: src_path.clone(),
+            storage_root: None,
+            config: RepoConfig::default(),
+            refresh: Default::default(),
+        })
+        .expect("subdirectory ensure should succeed");
+
+    assert_eq!(subdir.addr, root.addr, "one daemon serves the worktree");
+    assert_eq!(subdir.repo_id, root.repo_id);
+    assert_eq!(
+        root.repo_id,
+        fs::canonicalize(&repo_path)
+            .expect("repo should canonicalize")
+            .to_string_lossy()
+    );
+    assert!(
+        !src_path.join(".flashgrep-index-engine").exists(),
+        "a subdirectory request must not create a second workspace"
+    );
+
+    DaemonClient::new(root.addr)
+        .send(flashgrep::daemon::protocol::Request::Shutdown)
+        .expect("shutdown should succeed");
+}
+
+#[test]
 fn managed_client_glob_uses_daemon_protocol_scope() {
     if !supports_managed_daemon_tests() {
         return;
