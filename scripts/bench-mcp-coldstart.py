@@ -229,6 +229,11 @@ def main() -> int:
     )
     parser.add_argument("--work-dir", help="reuse corpora here instead of a temporary directory")
     parser.add_argument("--binary", help="flashgrep binary (defaults to target/release)")
+    parser.add_argument(
+        "--summary-title",
+        default="cold-start first call",
+        help="heading used when GITHUB_STEP_SUMMARY is set",
+    )
     options = parser.parse_args()
 
     binary = (
@@ -268,11 +273,11 @@ def main() -> int:
     )
 
     try:
-        print(
+        lines = [
             "| corpus | client gap | first call, spawned on demand "
-            "| first call, prewarmed | initialize (before / after) | warm (before / after) |"
-        )
-        print("| --- | ---: | ---: | ---: | ---: | ---: |")
+            "| first call, prewarmed | initialize (before / after) | warm (before / after) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+        ]
         for label, path, _, _, _ in corpora:
             before = (
                 measure(previous_server, path, binary, gaps, options.runs)
@@ -283,20 +288,26 @@ def main() -> int:
             for gap in gaps:
                 after_row = after[gap]
                 if before is None:
-                    print(
+                    lines.append(
                         f"| {label} | {gap} ms | — | {after_row['first']:.1f} ms "
                         f"(min {after_row['first_min']:.1f}) "
                         f"| {after_row['initialize']:.1f} ms | {after_row['warm']:.1f} ms |"
                     )
                     continue
                 before_row = before[gap]
-                print(
+                lines.append(
                     f"| {label} | {gap} ms | {before_row['first']:.1f} ms "
                     f"| {after_row['first']:.1f} ms (min {after_row['first_min']:.1f}) "
                     f"| {before_row['initialize']:.1f} / {after_row['initialize']:.1f} ms "
                     f"| {before_row['warm']:.1f} / {after_row['warm']:.1f} ms |"
                 )
             shutdown_daemon(binary, path)
+        table = "\n".join(lines)
+        print(table)
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            with open(summary_path, "a", encoding="utf-8") as summary:
+                summary.write(f"## {options.summary_title}\n\n{table}\n\n")
     finally:
         if previous_server is not None:
             previous_server.unlink(missing_ok=True)
