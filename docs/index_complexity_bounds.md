@@ -1297,6 +1297,40 @@ stderr is detached when it is spawned; the bridge writes the same format under `
 so a reader can separate process start, connection, open and the pump. `warm_restart_serves_the_restored_view_and_then_settles`
 and `a_ready_repo_reports_its_probe_interval_and_a_growing_view_age` pin the protocol half.
 
+## The cold path resolved the same root with Git twice
+
+Starting a daemon took two root resolutions on the client side. `located_workspace` walks the
+input's ancestors for `.git` with `stat` calls to find the state file and returns the root it
+found, and then `connect_stream` threw that answer away and called `normalize_open_params`,
+which asks `git rev-parse --show-toplevel` the same question. The daemon resolves the request
+again when it serves the open, so the client's second answer was never the one that mattered:
+it cost a fork/exec - `~10 ms` in the comment on `WorkspaceDiscovery` - on the one path where
+nothing is warm yet, and the connect fell by exactly that much once it was gone.
+
+The request now names what the walk found: `repo_path` is that root and `storage_root` is the
+directory the state file lives under, so the daemon resolves to the same workspace from
+parameters instead of from the filesystem. `open_repo`'s fast path sends the same shape, one
+request type for one question.
+
+Cold first call, `FLASHGREP_PHASE_LOG` on the bridge, four starts per cell on a machine at
+load 4–10, one outlier from a rebuild dropped:
+
+| corpus | `first_call` before | after | `connect_us` before | after |
+| --- | --- | --- | --- | --- |
+| 1.85 MB / 162 files | `40.4–44.3 ms` | `29.2–30.7 ms` | `17.1–19.4 ms` | `6.9–7.6 ms` |
+| 16.9 MB / 1296 files | `38.4–48.1 ms` | `30.1–39.0 ms` | `15.0–18.2 ms` | `5.9–7.2 ms` |
+
+The control is the same corpus searched with `--no-git`, where `resolve_workspace_root` never
+runs Git: `connect_us` there is `6.9–7.4 ms`. The connect now matches it, which is the whole
+claim - the remaining Git spawn on this path is the daemon's, inside `open_us` (`13.0–23.5 ms`
+against `3.3 ms` for the same open with `--no-git`), and it belongs to the daemon's own
+resolution, not to a duplicate.
+
+Validating the input moved with it. `located_workspace` now canonicalizes through
+`normalize_workspace_input`, the function the resolver itself uses, so a `--repo` that names a
+file still fails the tool call with `workspace must be a directory: …` and fails it before
+anything is spawned; `mcp_invalid_default_repo_only_fails_the_tool_call` pins that message.
+
 ## A cold connect starts one daemon, once
 
 `ManagedDaemonClient::connect_stream` is the path the stdio bridge uses: one stream for the

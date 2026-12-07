@@ -11,7 +11,7 @@ use std::{
 use crate::{
     config::GitMode,
     error::{AppError, Result},
-    path_utils::{normalize_existing_path, normalize_path_from_cwd},
+    path_utils::normalize_path_from_cwd,
 };
 
 use super::{
@@ -20,7 +20,7 @@ use super::{
         EnsureRepoParams, GlobParams, OpenRepoParams, RepoStatus, Request, Response, SearchParams,
     },
     server::read_state_file,
-    workspace_location::resolve_repo_config,
+    workspace_location::{normalize_workspace_input, resolve_repo_config},
 };
 
 const DEFAULT_DAEMON_STATE_FILE: &str = "daemon-state.json";
@@ -107,13 +107,16 @@ impl ManagedDaemonClient {
         // A daemon that already serves this workspace can resolve the request from its own
         // cache, so nothing here has to spawn Git. `located_workspace` finds it with stat()
         // calls; only starting a daemon needs the root that Git names.
-        let (root, state_file) = located_workspace(
+        let located = located_workspace(
             &params.repo_path,
             params.storage_root.as_deref(),
             params.config.git_mode,
         )?;
-        if let Some(state) = self.healthy_daemon_state(&state_file) {
-            return Self::ensure_repo_on_daemon(state.addr, &located_ensure_params(&params, root)?);
+        if let Some(state) = self.healthy_daemon_state(&located.state_file()) {
+            return Self::ensure_repo_on_daemon(
+                state.addr,
+                &located_ensure_params(&params, located.root)?,
+            );
         }
 
         let params = normalize_ensure_params(params)?;
@@ -149,13 +152,13 @@ impl ManagedDaemonClient {
     }
 
     pub fn open_repo(&self, params: OpenRepoParams) -> Result<OpenedRepo> {
-        let (root, state_file) = located_workspace(
+        let located = located_workspace(
             &params.repo_path,
             params.storage_root.as_deref(),
             params.config.git_mode,
         )?;
-        if let Some(state) = self.healthy_daemon_state(&state_file) {
-            return Self::open_repo_on_daemon(state.addr, &located_open_params(&params, root)?);
+        if let Some(state) = self.healthy_daemon_state(&located.state_file()) {
+            return Self::open_repo_on_daemon(state.addr, &located_open_request(&params, &located));
         }
 
         let params = normalize_open_params(params)?;
@@ -245,19 +248,19 @@ impl ManagedDaemonClient {
     /// exists for the bridge, which pumps a single stream for the life of its process and
     /// would otherwise spend a ping and an `open_repo` on connections it throws away.
     pub fn connect_stream(&self, params: &OpenRepoParams) -> Result<(TcpStream, OpenRepoParams)> {
-        let (root, state_file) = located_workspace(
+        let located = located_workspace(
             &params.repo_path,
             params.storage_root.as_deref(),
             params.config.git_mode,
         )?;
-        if let Some(stream) = connect_from_state_file(&state_file) {
-            return Ok((stream, located_open_params(params, root)?));
+        if let Some(stream) = connect_from_state_file(&located.state_file()) {
+            return Ok((stream, located_open_request(params, &located)));
         }
 
-        // Nothing is listening yet, so a daemon has to be started, and its state file
-        // belongs at the root only Git can name.
-        let params = normalize_open_params(params.clone())?;
-        let state_file = state_file_of_normalized_open(&params)?;
+        // Nothing is listening yet, so a daemon has to be started, and its state file belongs
+        // where the walk above found this workspace's storage root.
+        let state_file = located.state_file();
+        let params = located_open_request(params, &located);
         let lock_file = daemon_start_lock_file_path(&state_file);
         let started = Instant::now();
         loop {
@@ -453,7 +456,7 @@ fn normalize_open_params(params: OpenRepoParams) -> Result<OpenRepoParams> {
     })
 }
 
-/// The workspace root a request names, and the state file of a daemon that serves it -
+/// The workspace root a request names, and the storage root a daemon serving it uses -
 /// resolved without Git.
 ///
 /// A managed daemon writes its state file into the storage root of the workspace it serves,
@@ -462,14 +465,25 @@ fn normalize_open_params(params: OpenRepoParams) -> Result<OpenRepoParams> {
 /// cost of a few `stat` calls. Two cases need no walk: an explicit `storage_root` names the
 /// file outright, and filesystem mode never widens past the input.
 ///
-/// This is only a lookup. Starting a daemon still resolves the root with Git, because that is
-/// where its state file has to be written for every other client to find it.
+/// The input is validated the way `resolve_repo_config` validates it, so a path that is not a
+/// directory fails here with the same message and before anything is spawned.
+struct LocatedWorkspace {
+    root: PathBuf,
+    storage_root: PathBuf,
+}
+
+impl LocatedWorkspace {
+    fn state_file(&self) -> PathBuf {
+        self.storage_root.join(DEFAULT_DAEMON_STATE_FILE)
+    }
+}
+
 fn located_workspace(
     repo_path: &Path,
     storage_root: Option<&Path>,
     git_mode: GitMode,
-) -> Result<(PathBuf, PathBuf)> {
-    let input = normalize_existing_path(repo_path)?;
+) -> Result<LocatedWorkspace> {
+    let input = normalize_workspace_input(repo_path)?;
     let root = match git_mode {
         GitMode::Filesystem => input.clone(),
         GitMode::Auto => input
@@ -481,7 +495,7 @@ fn located_workspace(
         Some(storage_root) => normalize_path_from_cwd(storage_root)?,
         None => root.join(DEFAULT_STORAGE_DIR),
     };
-    Ok((root.clone(), storage_root.join(DEFAULT_DAEMON_STATE_FILE)))
+    Ok(LocatedWorkspace { root, storage_root })
 }
 
 /// A request that names the workspace `located_workspace` found: the root itself, so the
@@ -499,17 +513,20 @@ fn located_ensure_params(params: &EnsureRepoParams, root: PathBuf) -> Result<Ens
     })
 }
 
-fn located_open_params(params: &OpenRepoParams, root: PathBuf) -> Result<OpenRepoParams> {
-    Ok(OpenRepoParams {
-        repo_path: root,
-        storage_root: params
-            .storage_root
-            .as_deref()
-            .map(normalize_path_from_cwd)
-            .transpose()?,
+/// The open request for a workspace `located_workspace` found: the root and the storage root
+/// its state file lives under, named outright, so the daemon resolves it to the same workspace
+/// without widening either.
+///
+/// `normalize_open_params` would resolve both with `git rev-parse --show-toplevel`, and the
+/// daemon resolves them again when it serves the open, so paying for it on the client side was
+/// one spawn for an answer the caller already had - on the cold path, before the daemon existed.
+fn located_open_request(params: &OpenRepoParams, located: &LocatedWorkspace) -> OpenRepoParams {
+    OpenRepoParams {
+        repo_path: located.root.clone(),
+        storage_root: Some(located.storage_root.clone()),
         config: params.config.clone(),
         refresh: params.refresh.clone(),
-    })
+    }
 }
 
 /// The state file of already normalized params, without a second resolution.
@@ -564,19 +581,20 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().join("repo");
         let nested = root.join("crates").join("inner");
+        let source = nested.join("src");
         std::fs::create_dir_all(nested.join(".git")).expect("fake worktree");
-        std::fs::create_dir_all(&nested).expect("nested dir");
+        std::fs::create_dir_all(&source).expect("source dir");
 
-        let (found_root, state_file) =
-            located_workspace(&nested.join("src"), None, GitMode::Auto).expect("locate");
+        let located = located_workspace(&source, None, GitMode::Auto).expect("locate");
 
         assert_eq!(
-            std::fs::canonicalize(&found_root).expect("canonical"),
+            std::fs::canonicalize(&located.root).expect("canonical"),
             std::fs::canonicalize(&nested).expect("canonical")
         );
         assert_eq!(
-            state_file,
-            found_root
+            located.state_file(),
+            located
+                .root
                 .join(".flashgrep-index-engine")
                 .join("daemon-state.json")
         );
@@ -590,11 +608,10 @@ mod tests {
         std::fs::create_dir_all(root.join(".git")).expect("fake worktree");
         std::fs::create_dir_all(&nested).expect("nested dir");
 
-        let (found_root, _) =
-            located_workspace(&nested, None, GitMode::Filesystem).expect("locate");
+        let located = located_workspace(&nested, None, GitMode::Filesystem).expect("locate");
 
         assert_eq!(
-            std::fs::canonicalize(&found_root).expect("canonical"),
+            std::fs::canonicalize(&located.root).expect("canonical"),
             std::fs::canonicalize(&nested).expect("canonical")
         );
     }
@@ -607,12 +624,14 @@ mod tests {
         std::fs::create_dir_all(&repo).expect("repo dir");
         std::fs::create_dir_all(&storage).expect("storage dir");
 
-        let (found_root, state_file) =
-            located_workspace(&repo, Some(&storage), GitMode::Auto).expect("locate");
+        let located = located_workspace(&repo, Some(&storage), GitMode::Auto).expect("locate");
 
-        assert_eq!(found_root, std::fs::canonicalize(&repo).expect("canonical"));
         assert_eq!(
-            state_file,
+            located.root,
+            std::fs::canonicalize(&repo).expect("canonical")
+        );
+        assert_eq!(
+            located.state_file(),
             std::fs::canonicalize(&storage)
                 .expect("canonical")
                 .join("daemon-state.json")

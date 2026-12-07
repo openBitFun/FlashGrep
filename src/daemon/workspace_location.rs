@@ -104,7 +104,7 @@ impl WorkspaceDiscovery {
 
 /// Canonicalizes and validates the input before anything cached is keyed on it, so a
 /// deleted directory reports the same error on every request instead of a stale root.
-fn normalize_workspace_input(input_path: &Path) -> Result<PathBuf> {
+pub(super) fn normalize_workspace_input(input_path: &Path) -> Result<PathBuf> {
     let input = normalize_existing_path(input_path)?;
     if !input.is_dir() {
         return Err(AppError::Protocol(format!(
