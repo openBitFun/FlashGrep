@@ -1,6 +1,6 @@
 {
   "name": "flashgrep-mcp",
-  "version": "0.2.18",
+  "version": "0.2.19",
   "private": true,
   "description": "MCP server for flashgrep repository search",
   "engines": {

@@ -183,7 +183,7 @@ The full host-specific setup, release bundle layout, tool schemas, and option re
 
 The release MCP bundle is the recommended installation path for agents that support MCP. It contains the Node.js MCP bridge, the six platform binaries, and the reusable `flashgrep-search` skill in one archive.
 
-Download the [latest release](https://github.com/openBitFun/FlashGrep/releases/latest) or pin the current [v0.2.20 release](https://github.com/openBitFun/FlashGrep/releases/tag/v0.2.20). The direct bundle link is [`flashgrep-mcp.zip`](https://github.com/openBitFun/FlashGrep/releases/latest/download/flashgrep-mcp.zip). Extract it to a stable directory and use that directory as `<FLASHGREP_MCP_DIR>` below. Node.js 18 or newer is required.
+Download the [latest release](https://github.com/openBitFun/FlashGrep/releases/latest) or pin the current [v0.2.21 release](https://github.com/openBitFun/FlashGrep/releases/tag/v0.2.21). The direct bundle link is [`flashgrep-mcp.zip`](https://github.com/openBitFun/FlashGrep/releases/latest/download/flashgrep-mcp.zip). Extract it to a stable directory and use that directory as `<FLASHGREP_MCP_DIR>` below. Node.js 18 or newer is required.
 
 ### Configure the MCP server
 
@@ -337,7 +337,7 @@ The CI workflow runs a short concurrent search test on each platform. For a sust
 
 To run the same 30-minute test locally, run `cargo fetch --locked` followed by `python scripts/test-crate-consumer.py --soak`.
 
-The project uses GitHub Actions to build release binaries for Linux, macOS, and Windows and to assemble the MCP distribution bundle. Push a version tag such as `v0.2.20` to publish GitHub release assets through the [build-packages workflow](https://github.com/openBitFun/FlashGrep/actions/workflows/build-packages.yml).
+The project uses GitHub Actions to build release binaries for Linux, macOS, and Windows and to assemble the MCP distribution bundle. Push a version tag such as `v0.2.21` to publish GitHub release assets through the [build-packages workflow](https://github.com/openBitFun/FlashGrep/actions/workflows/build-packages.yml).
 
 When changing execution paths, keep one clear primary path. Compatibility branches should exist only when they represent a real external constraint; the index engine and daemon are deliberately organized around a single published workspace view.
 
@@ -392,7 +392,7 @@ flashgrep --version
 
 ## 给其他 AI Agent 安装 FlashGrep
 
-推荐直接使用 [最新 Release](https://github.com/openBitFun/FlashGrep/releases/latest) 中的 [`flashgrep-mcp.zip`](https://github.com/openBitFun/FlashGrep/releases/latest/download/flashgrep-mcp.zip)。当前固定版本是 [v0.2.20](https://github.com/openBitFun/FlashGrep/releases/tag/v0.2.20)。压缩包已经包含 MCP server、六个平台的后端二进制和 `skills/flashgrep-search`。
+推荐直接使用 [最新 Release](https://github.com/openBitFun/FlashGrep/releases/latest) 中的 [`flashgrep-mcp.zip`](https://github.com/openBitFun/FlashGrep/releases/latest/download/flashgrep-mcp.zip)。当前固定版本是 [v0.2.21](https://github.com/openBitFun/FlashGrep/releases/tag/v0.2.21)。压缩包已经包含 MCP server、六个平台的后端二进制和 `skills/flashgrep-search`。
 
 解压后把目录记为 `<FLASHGREP_MCP_DIR>`，确认 Node.js 版本不低于 18，然后在 Agent 的 MCP 配置中加入：
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.2.19 - 2026-12-08
+
+- Start the backend during the MCP handshake to reduce first-query latency.
+- Bundle FlashGrep v0.2.21 with workspace search and index publication fixes.
+
 ## v0.2.18 - 2026-12-05
 
 - Updated the bundled `flashgrep` backend to v0.2.20.
