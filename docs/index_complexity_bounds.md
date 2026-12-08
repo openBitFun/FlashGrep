@@ -1498,11 +1498,25 @@ that a spawned daemon answers and can be shut down; it has no count of its own.
   warm answer (`0.23–2.72 ms` on the three corpora). This note measures it and shows that
   prewarming does not remove it, but does not bound how long the attach takes on a larger
   vocabulary than these corpora have.
-- Hiding the backend boot behind the handshake is not a bound on the cold first call. It is
-  a reordering that pays only when the client's own gap between `initialize` and its first
-  `tools/call` exceeds the remaining boot; a client that calls in the same tick still pays
-  it, and the table above measures that case at the same cost as before the change.
+- Hiding the backend boot behind the handshake is a reordering, not a bound on the cold first
+  call. It moves the break-even from "the client's gap is longer than the boot" to "the client
+  leaves any gap at all": with a gap of `g` the answer arrives at `B` instead of `g + B`, which
+  is why every prewarmed row above is lower than its demand row at every non-zero gap - on
+  Windows by `15.7 ms` at a 20 ms gap and `42.0 ms` at 40 ms - and why the floor is only reached
+  once the gap covers the remaining boot. A client that calls in the same tick gains nothing
+  from the reordering, and one that never calls a tool pays for a daemon it does not query.
 - Prewarming starts a managed daemon for the server's default repository as soon as the
   process runs, so a client that only ever calls `tools/list`, or that always passes
   `repo_path`, warms a workspace it may never query. Nothing in the server detects that case,
   and nothing here bounds how much that costs beyond one daemon for one root.
+- The cold first call's remaining budget is named, not attacked. On the development machine
+  the bridge's phase log puts `connect_us` at `5.9–8.0 ms` (process start, bind, state file) and
+  `open_us` at `3.0–6.1 ms` (index attach) now that root resolution spawns nothing; on the
+  runners node's own `initialize` is `26.4–33.4 ms` on ubuntu, `46.3–106.1 ms` on macOS and
+  `37.8–45.6 ms` on Windows, and a Windows first call of `55.7–103.2 ms` is mostly that plus the
+  boot. None of it is being reduced further: the runner moves `initialize` by a third between
+  sweeps on identical bytes (`21.9–22.7 ms` against `32.6–33.4 ms` on ubuntu), so the few
+  milliseconds of lever left are below the measurement's own variance, and nothing measured
+  here shows a user-visible cost that would justify the work. Windows is the one platform whose
+  cold call is not millisecond-scale; this note records the shape of that gap - a longer boot
+  plus a slower node start - rather than a fix for it.
