@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     env, fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Instant,
@@ -166,6 +167,48 @@ impl FileSegmentStore {
         self.segments_dir.join(&id.0)
     }
 
+    /// V5 stored a different Unicode fold. Rebuild postings from the committed
+    /// source and publish dictionary + postings together. The original segment
+    /// remains readable by any process still running the older binary.
+    fn migrate_inline_v5(&self, dir: &Path, docs: &FileSegmentDocTable) -> Result<PathBuf> {
+        let tokenizer = &self.tokenizer;
+        let destination = dir.join(format!(
+            "postings-v7-{}-{}-{}",
+            tokenizer.mode.as_str(),
+            tokenizer.min_sparse_len,
+            tokenizer.max_sparse_len
+        ));
+        if destination.is_dir() {
+            return Ok(destination);
+        }
+        let staging = tempfile::Builder::new()
+            .prefix(".postings-")
+            .tempdir_in(dir)?;
+        let mut lists = HashMap::<u64, Vec<u32>>::new();
+        for id in 0..docs.len() {
+            if docs.record(id)?.source_kind != super::SegmentDocSourceKind::Inline {
+                return Err(crate::AppError::InvalidIndex(
+                    "rebuild this externally sourced v5 base snapshot before searching".into(),
+                ));
+            }
+            let source = super::read_encoded_source_bytes_view(docs.source_slice(id)?)?.decode()?;
+            let mut terms = super::collect_document_posting_terms(&source, tokenizer);
+            terms.sort_unstable();
+            terms.dedup();
+            for term in terms {
+                lists.entry(term).or_default().push(id as u32);
+            }
+        }
+        write_term_dict_file(&staging.path().join(TERM_DICT_FILE), &lists)?;
+        write_postings_file(&staging.path().join(POSTINGS_FILE), &lists)?;
+        if let Err(error) = fs::rename(staging.path(), &destination) {
+            if !destination.is_dir() {
+                return Err(error.into());
+            }
+        }
+        Ok(destination)
+    }
+
     fn vocabulary_name_for_cache(&self, vocabulary: &Option<Arc<Vocabulary>>) -> Option<String> {
         vocabulary
             .as_ref()
@@ -246,10 +289,26 @@ impl SegmentStore for FileSegmentStore {
         let doc_table = FileSegmentDocTable::open(&segment_dir)?;
         let doc_addresses_elapsed = doc_addresses_started.elapsed();
         let term_dict_started = Instant::now();
-        let term_dict = TermDictionary::open_with(&segment_dir.join(TERM_DICT_FILE), vocabulary)?;
+        let dict_path = segment_dir.join(TERM_DICT_FILE);
+        let (term_dict, postings_dir) = match TermDictionary::open_with(&dict_path, vocabulary) {
+            Ok(dict) => (dict, segment_dir.clone()),
+            Err(error @ crate::AppError::InvalidIndex(_)) if self.repo_root.is_none() => {
+                let mut header = [0u8; 12];
+                fs::File::open(&dict_path)?.read_exact(&mut header)?;
+                if &header[..8] != b"CGTERM01" || header[8..] != 5u32.to_le_bytes() {
+                    return Err(error);
+                }
+                let migrated = self.migrate_inline_v5(&segment_dir, &doc_table)?;
+                (
+                    TermDictionary::open(&migrated.join(TERM_DICT_FILE))?,
+                    migrated,
+                )
+            }
+            Err(error) => return Err(error),
+        };
         let term_dict_elapsed = term_dict_started.elapsed();
         let postings_started = Instant::now();
-        let posting_lists = PostingLists::open_lazy(term_dict, &segment_dir.join(POSTINGS_FILE))?;
+        let posting_lists = PostingLists::open_lazy(term_dict, &postings_dir.join(POSTINGS_FILE))?;
         let postings_elapsed = postings_started.elapsed();
         let reader_started = Instant::now();
         let reader = std::sync::Arc::new(

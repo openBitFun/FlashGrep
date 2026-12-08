@@ -205,6 +205,13 @@ impl WorkspaceBaseSnapshotIndex {
             &reader_manifests,
         )?;
         reclaimer.execute(&candidates, &manifest_store, &segment_store, &delete_store)?;
+        let mut vocabularies = std::collections::HashSet::new();
+        for meta in manifest_store.list_manifests()? {
+            if let Some(reference) = manifest_store.load_manifest(&meta.manifest_id)?.vocabulary {
+                vocabularies.insert(reference.file);
+            }
+        }
+        super::remove_unreferenced_vocabularies(&index_root, &vocabularies)?;
         Ok(candidates.len())
     }
 }

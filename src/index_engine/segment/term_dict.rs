@@ -390,7 +390,7 @@ pub(crate) fn read_term_dict_entries(
 pub(crate) struct TermDictHeader {
     count: usize,
     /// `Some` when the dictionary defers to the snapshot vocabulary.
-    shard_index: Option<u32>,
+    pub(crate) shard_index: Option<u32>,
 }
 
 impl TermDictionary {

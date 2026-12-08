@@ -151,7 +151,7 @@ const ENV_BASE_SNAPSHOT_IN_MEMORY_POSTING_THRESHOLD_BYTES: &str =
     "FLASHGREP_BASE_SNAPSHOT_IN_MEMORY_POSTING_THRESHOLD_BYTES";
 const ENV_BASE_SNAPSHOT_SPILLED_BUCKET_SORT_MAX_RECORDS_PER_RUN: &str =
     "FLASHGREP_BASE_SNAPSHOT_SPILLED_BUCKET_SORT_MAX_RECORDS_PER_RUN";
-const SEGMENT_SCHEMA_FINGERPRINT: &str = "segment-publish-v8";
+const SEGMENT_SCHEMA_FINGERPRINT: &str = "segment-publish-v9";
 const DOCS_MAGIC: &[u8; 8] = b"CGDOCS01";
 const DOCS_VERSION: u32 = 4;
 const PATH_MAP_MAGIC: &[u8; 8] = b"CGPATH01";
@@ -767,15 +767,6 @@ impl WorkspaceBaseSnapshotIndex {
             Some(3),
         );
         publish_staged_base_snapshot(build_config, &staging_root)?;
-        let published_root = Self::index_root(build_config);
-        let published_manifest = FileManifestStore::open(&published_root)?.load_current()?;
-        remove_unreferenced_vocabularies(
-            &published_root,
-            published_manifest
-                .vocabulary
-                .as_ref()
-                .map(|reference| reference.file.as_str()),
-        )?;
         report_progress(
             on_progress,
             IndexProgressPhase::Writing,

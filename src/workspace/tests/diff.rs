@@ -2,36 +2,24 @@ use std::time::{Duration, SystemTime};
 
 use super::*;
 
-/// Every tracked file whose size and modification time still match the snapshot is
-/// taken as unchanged without being read. Making the file unreadable proves the diff
-/// never opens it: the old full-read diff failed here with `PermissionDenied`.
-#[cfg(unix)]
 #[test]
-fn unchanged_files_are_compared_by_stat_instead_of_being_read() {
-    use std::os::unix::fs::PermissionsExt;
-
+fn equal_size_and_restored_mtime_still_report_a_content_change() {
     let repo = TestRepo::new();
-    let tracked = repo.write("tracked.rs", "const NAME: &str = \"BASE\";\n");
+    let path = repo.write("tracked.rs", "OLD_CONTENT");
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
     repo.build();
-
-    let original = fs::metadata(&tracked)
-        .expect("metadata should succeed")
-        .permissions();
-    let mut locked = original.clone();
-    locked.set_mode(0o000);
-    fs::set_permissions(&tracked, locked).expect("permissions should be set");
-
-    let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
-        build_config: repo.build_config(),
-        ..Default::default()
-    })
-    .expect("workspace should open");
-    let diff = workspace
-        .diff_against_worktree()
-        .expect("an unchanged file should not be read");
-
-    fs::set_permissions(&tracked, original).expect("permissions should be restored");
-    assert!(diff.is_empty());
+    repo.write("tracked.rs", "NEW_CONTENT");
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let workspace = WorkspaceIndex::open(repo.build_config().into()).unwrap();
+    assert_eq!(
+        workspace.diff_against_worktree().unwrap().modified_files,
+        [path.to_string_lossy()]
+    );
 }
 
 #[test]

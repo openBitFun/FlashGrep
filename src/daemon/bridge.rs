@@ -66,6 +66,10 @@ pub fn serve_managed_stdio_bridge(repo: OpenRepoParams) -> Result<()> {
     };
     write_daemon_request(&mut daemon_writer, &open_request)?;
     if let Err(error) = await_daemon_response(&mut daemon_reader, &out_tx, BRIDGE_OPEN_REQUEST_ID) {
+        drop(out_tx);
+        stdout_handle
+            .join()
+            .map_err(|_| AppError::Protocol("managed daemon bridge writer panicked".into()))??;
         return serve_failed_bridge(&mut stdin_reader, error);
     }
     phases.mark("open");

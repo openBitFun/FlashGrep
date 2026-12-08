@@ -45,7 +45,7 @@ pub(crate) const VOCAB_MAGIC: &[u8; 8] = b"CGVOCAB3";
 pub(crate) const VOCAB_VERSION: u32 = 3;
 /// The directory a manifest names: it maps block slots to block files.
 pub(crate) const VOCAB_DIR_MAGIC: &[u8; 8] = b"CGVOCD01";
-pub(crate) const VOCAB_DIR_VERSION: u32 = 1;
+pub(crate) const VOCAB_DIR_VERSION: u32 = 2;
 pub(crate) const VOCAB_FILE_PREFIX: &str = "vocab-";
 pub(crate) const VOCAB_DIRECTORY_PREFIX: &str = "vocabdir-";
 /// magic + version + sub-blocks + key count + shard count + block count.
@@ -357,10 +357,17 @@ fn range_error(_: std::num::TryFromIntError) -> AppError {
 /// publish path can hard-link it again.
 fn write_named_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<u64> {
     let path = dir.join(name);
-    if fs::metadata(&path).map(|meta| meta.len()).ok() == Some(bytes.len() as u64) {
-        return Ok(bytes.len() as u64);
+    match fs::read(&path) {
+        Ok(existing) if existing == bytes => {}
+        Ok(_) => {
+            return Err(AppError::InvalidIndex(format!(
+                "vocabulary content collision at {}",
+                path.display()
+            )))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::write(path, bytes)?,
+        Err(error) => return Err(error.into()),
     }
-    fs::write(&path, bytes)?;
     Ok(bytes.len() as u64)
 }
 
@@ -399,19 +406,17 @@ fn block_bytes(slot: u32, keys: &[u64], positions: &[Vec<u32>]) -> Result<Vec<u8
     Ok(bytes)
 }
 
-/// Three crc32 passes over the same bytes with distinct domain prefixes, so a
-/// name collision needs all 96 bits to agree before a stale file is reused.
+/// The format reserves twelve bytes for a content address.
 fn content_digest(domain: &[u8], bytes: &[u8]) -> [u32; 3] {
-    let mut digest = [0u32; 3];
-    for (slot, salt) in digest.iter_mut().zip([b'a', b'b', b'c']) {
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(domain);
-        hasher.update(&[salt]);
-        hasher.update(&(bytes.len() as u64).to_le_bytes());
-        hasher.update(bytes);
-        *slot = hasher.finalize();
-    }
-    digest
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(domain)
+        .chain_update(bytes)
+        .finalize();
+    std::array::from_fn(|i| {
+        let n = 4 * i;
+        u32::from_le_bytes([digest[n], digest[n + 1], digest[n + 2], digest[n + 3]])
+    })
 }
 
 fn name_with_digest(prefix: &str, digest: [u32; 3]) -> String {
@@ -508,7 +513,7 @@ fn directory_header(bytes: &[u8]) -> Result<DirectoryHeader> {
         ));
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().expect("version"));
-    if version != VOCAB_DIR_VERSION {
+    if !matches!(version, 1 | VOCAB_DIR_VERSION) {
         return Err(AppError::InvalidIndex(format!(
             "unsupported vocabulary directory version: {version}"
         )));
@@ -558,6 +563,7 @@ fn directory_header(bytes: &[u8]) -> Result<DirectoryHeader> {
 /// the query it serves.
 #[derive(Debug)]
 pub(crate) struct Vocabulary {
+    _directory_pin: File,
     name: String,
     shard_sub_blocks: usize,
     key_count: usize,
@@ -682,18 +688,35 @@ impl Vocabulary {
     }
 
     fn read(path: &Path) -> Result<Self> {
+        let directory_pin = File::open(path)?;
+        directory_pin.lock_shared()?;
+        // Read by path after taking the lock in case vacuum won the open-to-lock race.
         let directory = fs::read(path)?;
+        let header = directory_header(&directory)?;
         // A directory is named after its own bytes, which is what lets an open
         // reader be handed out again for the same name. Checking the name here is
         // what makes that reuse safe rather than assumed.
         let named = path.file_name().map(|name| name.to_string_lossy());
-        if named.as_deref() != Some(directory_name(&directory).as_str()) {
+        let expected_name = if directory[8..12] == 1u32.to_le_bytes() {
+            // Directories written before v2 use three domain-prefixed CRCs.
+            let digest = (*b"abc").map(|salt| {
+                let mut crc = crc32fast::Hasher::new();
+                crc.update(b"flashgrep-vocabulary-directory");
+                crc.update(&[salt]);
+                crc.update(&(directory.len() as u64).to_le_bytes());
+                crc.update(&directory);
+                crc.finalize()
+            });
+            name_with_digest(VOCAB_DIRECTORY_PREFIX, digest)
+        } else {
+            directory_name(&directory)
+        };
+        if named.as_deref() != Some(expected_name.as_str()) {
             return Err(AppError::InvalidIndex(format!(
                 "vocabulary directory {} does not match its name",
                 path.display()
             )));
         }
-        let header = directory_header(&directory)?;
         let root = path.parent().unwrap_or_else(|| Path::new("."));
         let entries = directory_entries(&directory, &header);
 
@@ -742,6 +765,7 @@ impl Vocabulary {
         }
 
         Ok(Self {
+            _directory_pin: directory_pin,
             name: path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -1016,6 +1040,14 @@ mod tests {
             Vocabulary::open(&misnamed).is_err(),
             "a directory under another name must not open"
         );
+    }
+
+    #[test]
+    fn an_existing_same_length_artifact_must_match_its_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let name = super::block_name(b"original");
+        fs::write(temp.path().join(&name), b"modified").unwrap();
+        assert!(super::write_named_file(temp.path(), &name, b"original").is_err());
     }
 
     #[test]

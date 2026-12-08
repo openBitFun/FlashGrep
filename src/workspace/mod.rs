@@ -1,6 +1,5 @@
 mod base;
 mod freshness;
-mod overlay_cache;
 mod runtime;
 mod search;
 
@@ -29,7 +28,6 @@ use crate::{
     TokenizerMode,
 };
 
-use self::overlay_cache::OverlayCache;
 use self::runtime::{
     build_overlay_snapshot_state, diff_against_base_snapshot, merge_search_results,
     reconcile_dirty_paths_against_current_diff, scan_text_repository_files,
@@ -250,6 +248,7 @@ struct WorkspaceIndexInner {
     options: WorkspaceIndexOptions,
     cached_freshness: Mutex<Option<CachedFreshnessProbe>>,
     cached_view: Mutex<Option<CachedWorkspaceView>>,
+    overlay_cache: Mutex<Option<CachedOverlay>>,
     refresh_in_flight: AtomicBool,
     refresh_error: Mutex<Option<String>>,
 }
@@ -258,6 +257,12 @@ struct WorkspaceIndexInner {
 struct CachedFreshnessProbe {
     captured_at: Instant,
     probe: WorkspaceFreshness,
+}
+
+struct CachedOverlay {
+    base_manifest_id: String,
+    stamp: u64,
+    reader: IndexSnapshotReader,
 }
 
 /// Clears the view's single-flight flag when a background refresh leaves scope.
@@ -296,6 +301,7 @@ impl WorkspaceIndex {
                 },
                 cached_freshness: Mutex::new(None),
                 cached_view: Mutex::new(None),
+                overlay_cache: Mutex::new(None),
                 refresh_in_flight: AtomicBool::new(false),
                 refresh_error: Mutex::new(None),
             }),
@@ -408,33 +414,40 @@ impl WorkspaceIndex {
         query: &crate::QueryConfig,
         filter: Option<&PathFilter>,
     ) -> Result<WorkspaceQueryOutcome> {
-        match self.query_base_snapshot()? {
-            Some(base_snapshot) => {
-                let view = self.workspace_view(&base_snapshot)?;
-                let search_view = self.workspace_search_view()?;
-                let results = search_workspace_view(
-                    &search_view,
-                    &base_snapshot,
-                    view.overlay.as_ref(),
-                    query,
-                    filter,
-                )?;
-                Ok(WorkspaceQueryOutcome {
-                    results,
-                    view: view.freshness,
-                })
-            }
-            None => Ok(WorkspaceQueryOutcome {
-                results: self.scan_search_with_filter(query, filter)?,
-                view: WorkspaceViewFreshness {
-                    state: WorkspaceViewState::ReadyClean,
-                    base_manifest_id: None,
-                    probe_interval: self.inner.options.probe_interval,
-                    view_age: Duration::ZERO,
-                    refresh_error: None,
-                },
-            }),
+        if let Some(base) = self.query_base_snapshot()? {
+            return self.search_indexed_view(&base, query, filter);
         }
+        Ok(WorkspaceQueryOutcome {
+            results: self.scan_search_with_filter(query, filter)?,
+            view: WorkspaceViewFreshness {
+                state: WorkspaceViewState::ReadyClean,
+                base_manifest_id: None,
+                probe_interval: self.inner.options.probe_interval,
+                view_age: Duration::ZERO,
+                refresh_error: None,
+            },
+        })
+    }
+
+    pub(crate) fn search_indexed_view(
+        &self,
+        base_snapshot: &IndexSnapshotReader,
+        query: &crate::QueryConfig,
+        filter: Option<&PathFilter>,
+    ) -> Result<WorkspaceQueryOutcome> {
+        let view = self.workspace_view(base_snapshot)?;
+        let search_view = self.workspace_search_view()?;
+        let results = search_workspace_view(
+            &search_view,
+            base_snapshot,
+            view.overlay.as_ref(),
+            query,
+            filter,
+        )?;
+        Ok(WorkspaceQueryOutcome {
+            results,
+            view: view.freshness,
+        })
     }
 
     /// Searches the workspace by resolving the view on every call and reports what each
@@ -635,7 +648,7 @@ impl WorkspaceIndex {
     /// than the query over it. A publication replaces the commit pointer, so while the
     /// pointer still names the publication the cached view already opened, that reader is
     /// the committed one and is reused.
-    fn query_base_snapshot(&self) -> Result<Option<IndexSnapshotReader>> {
+    pub(crate) fn query_base_snapshot(&self) -> Result<Option<IndexSnapshotReader>> {
         let committed =
             WorkspaceBaseSnapshotIndex::committed_manifest_id(&self.inner.options.build_config)?;
         if let Some(committed) = committed.as_deref() {
@@ -730,7 +743,10 @@ impl WorkspaceIndex {
         base_snapshot: &IndexSnapshotReader,
         base_manifest_id: &str,
     ) -> Result<CachedWorkspaceView> {
-        let diff = self.diff_against_worktree()?;
+        let diff = diff_against_base_snapshot(
+            &self.inner.options.build_config,
+            &base_snapshot.path_catalog()?,
+        )?;
         let overlay = self.materialize_overlay_snapshot_for_diff(base_snapshot, &diff)?;
         Ok(self.install_workspace_view(base_manifest_id, base_snapshot, overlay.as_ref()))
     }
@@ -818,23 +834,31 @@ impl WorkspaceIndex {
         base_snapshot: &IndexSnapshotReader,
         dirty: &IndexWorktreeDiff,
     ) -> Result<Option<IndexSnapshotReader>> {
+        let mut cache = self
+            .inner
+            .overlay_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if dirty.is_empty() {
+            *cache = None;
             return Ok(None);
         }
-        // Resolving the dirty documents is what makes the overlay reproducible from its
-        // inputs: the state carries their content hashes, so the stamp below changes
-        // whenever a dirty file's bytes do, even when the dirty path set does not.
         let state =
             build_overlay_snapshot_state(&self.repo_id(), &self.inner.options.build_config, dirty)?;
-        let index_root = &self.inner.options.build_config.storage_root;
         let base_manifest_id = &base_snapshot.manifest().manifest_id.0;
         let stamp = state.stamp();
-        let cache = OverlayCache::global();
-        if let Some(overlay) = cache.lookup(index_root, base_manifest_id, stamp) {
-            return Ok(Some(overlay));
+        if let Some(cached) = cache
+            .as_ref()
+            .filter(|entry| &entry.base_manifest_id == base_manifest_id && entry.stamp == stamp)
+        {
+            return Ok(Some(cached.reader.clone()));
         }
         let overlay = self.materialize_overlay_snapshot_reader(&state)?;
-        cache.store(index_root, base_manifest_id, stamp, overlay.clone());
+        *cache = Some(CachedOverlay {
+            base_manifest_id: base_manifest_id.clone(),
+            stamp,
+            reader: overlay.clone(),
+        });
         Ok(Some(overlay))
     }
 }

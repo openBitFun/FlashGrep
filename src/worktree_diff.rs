@@ -40,13 +40,8 @@ impl IndexWorktreeDiff {
 
 /// Diffs the worktree against the paths a snapshot committed.
 ///
-/// The snapshot records the size, modification time and content hash of every file it
-/// indexed, so a file whose size and modification time still match cannot have changed
-/// without the worktree lying about its own metadata: its content hash is taken as
-/// recorded and the file is not read. Only files whose stat moved are read and hashed,
-/// which is what keeps this walk off the per-query path on a clean tree. A snapshot
-/// built from git objects records no modification time, so its files always fall
-/// through to the content hash.
+/// A file copy can preserve both length and mtime. Reconciliation checks the
+/// content hash recorded by the snapshot, including for equal-length files.
 pub(crate) fn diff_against_snapshot_catalog(
     build_config: &BuildConfig,
     catalog: &SnapshotPathCatalog,
@@ -54,10 +49,7 @@ pub(crate) fn diff_against_snapshot_catalog(
     let scanned = scan_repository(build_config)?;
     let mut current = HashMap::with_capacity(scanned.len());
     for file in scanned {
-        current.insert(
-            file.path.to_string_lossy().into_owned(),
-            (file.size, file.mtime_nanos),
-        );
+        current.insert(file.path.to_string_lossy().into_owned(), file.size);
     }
 
     let mut modified_files = Vec::new();
@@ -70,13 +62,10 @@ pub(crate) fn diff_against_snapshot_catalog(
             .to_string_lossy()
             .into_owned();
         committed_paths.insert(path.clone());
-        let Some(&(size, mtime_nanos)) = current.get(path.as_str()) else {
+        let Some(&size) = current.get(path.as_str()) else {
             deleted_files.push(path);
             continue;
         };
-        if size == entry.size && mtime_nanos == entry.modified_at {
-            continue;
-        }
         match current_file_content_hash(Path::new(&path))? {
             Some(content_hash) if size == entry.size && content_hash == entry.content_hash => {}
             Some(_) => modified_files.push(path),

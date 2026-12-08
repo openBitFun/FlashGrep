@@ -10,6 +10,7 @@
 //! rebuild only ever adds the vocabulary file it needs.
 
 use super::*;
+use crate::index_engine::segment::{term_dict_bucket_id, TermDictionary};
 use std::collections::HashSet;
 
 pub(super) fn install_base_snapshot_vocabulary(
@@ -26,6 +27,33 @@ pub(super) fn install_base_snapshot_vocabulary(
         // pure overhead on top of the dictionary the shard already stores, which
         // is why such a snapshot keeps its dictionary inline and names no
         // vocabulary at all.
+        if previous_vocabulary.is_some() {
+            let shard = &mut shards[0];
+            let path = index_root
+                .join("segments")
+                .join(&shard.segment_id)
+                .join(TERM_DICT_FILE);
+            let bytes = fs::read(&path)?;
+            if TermDictionary::parse_header(&bytes, &path)?
+                .shard_index
+                .is_some()
+            {
+                let mut entries = read_term_dict_entries(&path, previous_vocabulary)?;
+                entries.sort_unstable_by_key(|entry| (term_dict_bucket_id(entry.key), entry.key));
+                fs::remove_file(&path)?;
+                let mut writer = TermDictStreamWriter::create(&path)?;
+                for entry in entries {
+                    writer.push_entry(entry.key, entry.postings_offset)?;
+                }
+                writer.finish()?;
+                let size = shard
+                    .size_bytes
+                    .saturating_sub(bytes.len() as u64)
+                    .saturating_add(fs::metadata(&path)?.len());
+                shard.size_bytes = size;
+                segments[0].size_bytes = size;
+            }
+        }
         return Ok(None);
     }
     // The slice index of a shard is its position here: the dictionary marker
@@ -73,9 +101,7 @@ pub(super) fn install_base_snapshot_vocabulary(
 }
 
 /// Rewrite a shard's dictionary with its offset column, unless the file already
-/// holds exactly those bytes. The bytes depend only on the shard's own documents,
-/// so a reused shard keeps the exact file its previous snapshot published and the
-/// publisher can hard-link it again instead of failing on a changed artifact.
+/// holds exactly those bytes. Preserve the published hard link on an exact match.
 fn write_shard_dictionary(path: &Path, shard_index: u32, offsets: &[u32]) -> Result<()> {
     let expected = external_term_dict_bytes(shard_index, offsets)?;
     if fs::metadata(path).map(|meta| meta.len()).ok() == Some(expected.len() as u64) {
@@ -91,33 +117,44 @@ fn write_shard_dictionary(path: &Path, shard_index: u32, offsets: &[u32]) -> Res
     write_external_term_dict(path, shard_index, offsets)
 }
 
-/// Drops the vocabulary files the published snapshot no longer names — the
-/// directory it does not name, and every block no live directory lists. A build
-/// writes into a staging root, so this runs against the published root after the
-/// manifest is in place: until then the new directory is not yet referenced and the
-/// old one still is. A reader that opened a superseded manifest may be mapping a
-/// removed file, which Unix keeps alive for the mapping and which otherwise fails
-/// as a retryable open error rather than reading other keys.
+/// Called under the base build lock after manifest GC. A reader in another
+/// process keeps a shared lock on its directory until its last lazy lookup.
 pub(super) fn remove_unreferenced_vocabularies(
     index_root: &Path,
-    keep: Option<&str>,
+    keep: &HashSet<String>,
 ) -> Result<()> {
-    let mut retained = HashSet::new();
-    if let Some(directory) = keep {
-        retained.insert(directory.to_owned());
-        let path = index_root.join(directory);
-        retained.extend(vocabulary_directory_blocks(&fs::read(&path)?)?);
-    }
-    for entry in fs::read_dir(index_root)?.flatten() {
+    let mut live_blocks = HashSet::new();
+    let mut blocks = Vec::new();
+    for entry in fs::read_dir(index_root)? {
+        let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !name.starts_with(VOCAB_FILE_PREFIX) && !name.starts_with(VOCAB_DIRECTORY_PREFIX) {
-            continue;
+        if name.starts_with(VOCAB_FILE_PREFIX) {
+            blocks.push(entry.path());
+        } else if name.starts_with(VOCAB_DIRECTORY_PREFIX) {
+            let path = entry.path();
+            if !keep.contains(name) {
+                let file = std::fs::File::open(&path)?;
+                match file.try_lock() {
+                    Ok(()) => {
+                        fs::remove_file(&path)?;
+                        continue;
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => {}
+                    Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+                }
+            }
+            live_blocks.extend(vocabulary_directory_blocks(&fs::read(path)?)?);
         }
-        if retained.contains(name) {
-            continue;
+    }
+    for block in blocks {
+        if !block
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| live_blocks.contains(name))
+        {
+            fs::remove_file(block)?;
         }
-        fs::remove_file(entry.path())?;
     }
     Ok(())
 }
@@ -325,7 +362,8 @@ mod tests {
         .expect("orphan block");
         fs::write(index_root.join("BASE_SNAPSHOT_KEY"), b"key").expect("write key");
 
-        remove_unreferenced_vocabularies(index_root, Some(&kept_artifact.name)).expect("sweep");
+        remove_unreferenced_vocabularies(index_root, &HashSet::from([kept_artifact.name.clone()]))
+            .expect("sweep");
         assert!(
             index_root.join(&kept_artifact.name).exists(),
             "the directory the manifest names survives"
@@ -342,7 +380,11 @@ mod tests {
             "the sweep only owns vocabulary files"
         );
 
-        remove_unreferenced_vocabularies(index_root, None).expect("sweep");
+        let live = Vocabulary::open(&index_root.join(&kept_artifact.name)).unwrap();
+        remove_unreferenced_vocabularies(index_root, &HashSet::new()).expect("sweep while pinned");
+        assert!(live.offset_index(0, 1).is_some());
+        drop(live);
+        remove_unreferenced_vocabularies(index_root, &HashSet::new()).expect("sweep");
         for block in &kept_blocks {
             assert!(
                 !index_root.join(block).exists(),

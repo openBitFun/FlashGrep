@@ -247,23 +247,16 @@ impl SearchEngine {
         filter: Option<&PathFilter>,
         policy: SearchPolicy,
     ) -> Result<SearchResponse> {
-        if !self.base_snapshot_is_committed()? {
+        let workspace = self.workspace()?;
+        let Some(base) = workspace.query_base_snapshot()? else {
             return self.search_without_index(config, filter, policy);
-        }
+        };
         Ok(SearchResponse {
             backend: SearchBackend::Index,
-            results: self.workspace()?.search_with_filter(config, filter)?,
+            results: workspace
+                .search_indexed_view(&base, config, filter)?
+                .results,
         })
-    }
-
-    /// Whether the workspace has a base snapshot a search can be answered from.
-    ///
-    /// This reads the manifest, not the snapshot: the search opens the reader itself,
-    /// so opening it here as well only doubled the cost of the check. A manifest that
-    /// names no base snapshot means there is no index to read, which the caller turns
-    /// into a policy decision rather than an error.
-    fn base_snapshot_is_committed(&self) -> Result<bool> {
-        Ok(WorkspaceBaseSnapshotIndex::read_snapshot_metadata(&self.build_config)?.is_some())
     }
 
     fn search_without_index(
@@ -664,6 +657,28 @@ mod tests {
             .expect("FallbackToScan should scan");
         assert_eq!(scanned.backend, SearchBackend::Scan);
         assert_eq!(scanned.results.matched_lines, 1);
+    }
+
+    #[test]
+    fn missing_committed_segment_obeys_search_policy() {
+        let repo = crate::test_support::TestRepo::new();
+        repo.write("main.rs", "NEEDLE");
+        repo.build();
+        let config = repo.build_config();
+        let root = crate::index_engine::WorkspaceBaseSnapshotIndex::index_root(&config);
+        let segment = fs::read_dir(root.join("segments"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::remove_file(segment.join("docs.bin")).unwrap();
+        let engine = SearchEngine::new(config);
+        let query = line_match_fixed_query("NEEDLE");
+        assert!(engine.search(&query, SearchPolicy::IndexOnly).is_err());
+        let response = engine.search(&query, SearchPolicy::FallbackToScan).unwrap();
+        assert_eq!(response.backend, SearchBackend::Scan);
+        assert_eq!(response.results.matched_lines, 1);
     }
 
     #[test]

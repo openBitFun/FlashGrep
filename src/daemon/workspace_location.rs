@@ -87,9 +87,15 @@ fn resolve_workspace_root(input: &Path, git_mode: GitMode) -> Result<PathBuf> {
     if git_mode == GitMode::Filesystem {
         return Ok(input.to_path_buf());
     }
-    // A bare repository is Git's object database, not a source worktree. Its root holds `HEAD`
-    // and `objects/` directly and a worktree root never does, so the shape is the whole test.
-    if input.join("HEAD").is_file() && input.join("objects").is_dir() {
+    if input.join("HEAD").is_file()
+        && input.join("objects").is_dir()
+        && crate::process::command("git")
+            .arg("-C")
+            .arg(input)
+            .args(["rev-parse", "--is-bare-repository"])
+            .output()
+            .is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"true"))
+    {
         return Err(AppError::Protocol(
             "a bare Git repository has no workspace files".into(),
         ));
@@ -183,10 +189,34 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_repository_is_rejected_without_git() {
+    fn head_and_objects_are_valid_worktree_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(crate::process::command("git")
+            .arg("init")
+            .arg(dir.path())
+            .output()
+            .unwrap()
+            .status
+            .success());
+        fs::write(dir.path().join("HEAD"), "file in the worktree").unwrap();
+        fs::create_dir(dir.path().join("objects")).unwrap();
+        let resolved = resolve_repo_config(dir.path().into(), None, config(GitMode::Auto)).unwrap();
+        assert_eq!(
+            resolved.workspace.root,
+            fs::canonicalize(dir.path()).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_bare_repository_is_rejected() {
         let dir = unique_dir("bare");
-        fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
-        fs::create_dir_all(dir.join("objects")).expect("objects");
+        assert!(crate::process::command("git")
+            .args(["init", "--bare"])
+            .arg(&dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
 
         let error = resolve_repo_config(dir.clone(), None, config(GitMode::Auto))
             .expect_err("a bare repository has no workspace files");

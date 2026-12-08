@@ -869,6 +869,34 @@ fn base_snapshot_reshards_when_the_shard_count_changes() {
 }
 
 #[test]
+fn an_unchanged_shard_can_move_between_inline_and_shared_dictionaries() {
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let config = build_config(&repo, &temp.path().join("index"));
+    super::set_shard_count_override(2);
+    let name_in = |shard| {
+        (0..100)
+            .map(|i| format!("{i}.txt"))
+            .find(|name| super::base_snapshot_shard_id(name, 2) == shard)
+            .unwrap()
+    };
+    let left = repo.join(name_in(0));
+    let right = repo.join(name_in(1));
+    std::fs::write(left, "persistent term").unwrap();
+    let build = || {
+        let reader =
+            WorkspaceBaseSnapshotIndex::build_and_open(&config, &RepoId("repo".into())).unwrap();
+        reader.path_catalog().unwrap().len()
+    };
+    assert_eq!(build(), 1);
+    std::fs::write(&right, "other term").unwrap();
+    assert_eq!(build(), 2);
+    std::fs::remove_file(right).unwrap();
+    assert_eq!(build(), 1);
+}
+
+#[test]
 #[cfg(unix)]
 fn sharded_base_snapshot_shares_one_vocabulary_across_its_shards() {
     let temp = TempDir::new().expect("temp dir");

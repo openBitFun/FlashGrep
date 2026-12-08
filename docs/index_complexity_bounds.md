@@ -623,23 +623,16 @@ returns the wrong postings.
 Lemma 9's layout avoids the first problem by storing presence, not slots, and the
 second by naming everything after its own bytes:
 
-- the vocabulary is a **directory** `vocabdir-<3 × crc32>.bin` plus `B ≤ 512` **blocks**
-  `vocab-<3 × crc32>.bin`, each a digest of its own bytes, so a publish never mutates
-  one — it adds new names;
-- the manifest carries the directory's name, so a reader that opens the old manifest
-  keeps mapping the old vocabulary, and never pairs new keys with old offsets;
-- one new key changes the block it hashes into and the directory that lists it, and
-  nothing else. That is what turned the failing case of the second version — a publish
-  that adds a gram and therefore rewrote all 1.58 MB — into 140 KB;
-- a shard's `term_dict.bin` is `280 + 4 · K_j` (lemma 3): the header names the slice
-  and the column holds that shard's own offsets, so the file depends on that shard's
-  documents alone. An untouched shard publishes the exact bytes it published before
-  and the hard-link reuse of the publish path is untouched;
-- the superseded directory and the blocks it named are removed only after the manifest
-  that names the new one is in place
-  ([`vocabulary_install.rs`](../src/index_engine/workspace/base_snapshot/vocabulary_install.rs)).
-  A reader still mapping them keeps the bytes; a reader that opens one by path after
-  removal gets a retryable miss rather than a mismatched pair.
+- The manifest names a vocabulary directory, which lists up to 512 blocks. Both use
+  domain-separated SHA-256 truncated to the 96 bits reserved by the directory format.
+  The publisher compares bytes before reusing an existing file.
+- With a fixed bucket subdivision, a new key changes its block and the directory.
+  Crossing a subdivision threshold can reorder a shard's offset column. A shared
+  segment ID includes the subdivision count and the shard's slice index. A single
+  remaining shard publishes an inline dictionary.
+- Vacuum retains the vocabularies of surviving manifests. A reader holds a shared
+  lock on its vocabulary directory so that vacuum also preserves its lazily opened
+  blocks across processes.
 
 The offsets were written into the vocabulary first, which costs nothing in bytes —
 `4 · Σ_j K_j` is paid whichever file holds the column — and everything in write
@@ -831,18 +824,12 @@ facade reconciled against the worktree on every query, because a query that land
 the facade now states instead of what it pays for. What the per-query reconcile was
 spending, though, was not the walk:
 
-- The diff read **every file in the repository** and compared a `crc32` of its contents
-  against the snapshot, to answer a question the snapshot's own metadata already
-  answers. A snapshot records `size` and `modified_at` per path, and the scan reports
-  both, so a file whose stat still matches cannot have changed: its recorded hash is
-  taken as current and the file is never opened. Only files whose stat moved are read
-  and compared by content, which is what keeps a `touch` from looking like an edit.
-  Snapshots built from git objects record no modification time, so their files always
-  fall through to the content hash.
+- Each reconciliation reads file content and compares its hash with the snapshot.
+  Equal-length edits can preserve the modification time, including during file restoration.
 - The overlay was cleared and republished on every query, even when the dirty set and
   the dirty documents' content were identical to the previous query's. The state the
   publish is built from carries each document's `content_hash`, so it can be stamped:
-  `OverlayCache` reuses the materialized reader when the base publication and the stamp
+  Each workspace reuses the materialized reader when the base publication and the stamp
   both match, and replaces the entry otherwise. Stamping the resolved documents rather
   than the dirty path set is what makes this sound — a new file rewritten in place keeps
   the same path set and must not reuse the old overlay, and
@@ -884,11 +871,9 @@ changed is how often a query pays it. Cold open is within noise of the previous 
 (`4.13 → 4.16 ms` on two shards, `15.9 → 17.0 ms` on eight): the first query still walks
 the tree and opens the snapshot, and that is the price of the first answer.
 
-The stat contract is the same one a build system or `git status` relies on: content that
-changes without moving `size` or `modified_at` is reported as unchanged. Every writer
-that goes through the filesystem moves `modified_at`; one that restores it deliberately
-can still deceive the diff, and `changed content with an unchanged stat` is what the
-note's soundness claims do not cover.
+The probe and cold-open timings above were measured with the earlier stat shortcut.
+Reconciliation now reads unchanged files too. Queries served within the probe interval
+still reuse the captured view.
 
 ### One schedule for all three entry points
 
