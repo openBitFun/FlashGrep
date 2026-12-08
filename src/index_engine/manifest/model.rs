@@ -15,6 +15,19 @@ pub struct Manifest {
     pub active_delete_segments: Vec<DeleteSegmentRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<ManifestSource>,
+    /// The shared vocabulary a sharded base snapshot reads its dictionaries
+    /// through. Named by the manifest, which is the artifact a publish switches
+    /// atomically, so a reader never pairs one snapshot's columns with another's
+    /// key table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocabulary: Option<VocabularyRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VocabularyRef {
+    pub file: String,
+    pub key_count: u64,
+    pub shard_count: u64,
 }
 
 impl Default for Manifest {
@@ -30,6 +43,7 @@ impl Default for Manifest {
             active_segments: Vec::new(),
             active_delete_segments: Vec::new(),
             source: None,
+            vocabulary: None,
         }
     }
 }

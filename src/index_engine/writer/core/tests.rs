@@ -61,6 +61,54 @@ fn sparse_test_config() -> EngineConfig {
 }
 
 #[test]
+fn legacy_inline_dictionary_is_reindexed_from_committed_source() {
+    let dir = tempdir().unwrap();
+    let config = EngineConfig {
+        index_root: dir.path().to_owned(),
+        ..Default::default()
+    };
+    let engine = IndexEngine::open(config.clone()).unwrap();
+    engine
+        .writer()
+        .add_document(test_doc("greek.txt", "ΑΣΣ"))
+        .unwrap();
+    engine.writer().commit().unwrap();
+    drop(engine);
+    let segment = fs::read_dir(dir.path().join("segments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    // Encode the predecessor's whole-string lowercase keys and v5 header.
+    let old_text = "ΑΣΣ".to_lowercase();
+    let lists = crate::index_engine::segment::build_posting_lists(
+        &[test_doc("greek.txt", &old_text)],
+        &config.tokenizer,
+    );
+    let dictionary = segment.join("term_dict.bin");
+    crate::index_engine::segment::write_term_dict_file(&dictionary, &lists).unwrap();
+    crate::index_engine::segment::write_postings_file(&segment.join("postings.bin"), &lists)
+        .unwrap();
+    let encoded = fs::read(&dictionary).unwrap();
+    let mut legacy = b"CGTERM01".to_vec();
+    legacy.extend(5u32.to_le_bytes());
+    legacy.extend_from_slice(&encoded[16..20]);
+    legacy.extend_from_slice(&encoded[24..]);
+    fs::write(&dictionary, legacy).unwrap();
+    for _ in 0..2 {
+        let engine = IndexEngine::open(config.clone()).unwrap();
+        let hits = engine
+            .reader()
+            .open_committed()
+            .unwrap()
+            .search(&query("ΑΣΣ"))
+            .unwrap();
+        assert_eq!(hits.matched_lines, 1);
+    }
+}
+
+#[test]
 fn refresh_exposes_recent_adds_to_snapshot_reader() {
     let engine = IndexEngine::open(test_config()).expect("engine should open");
     let writer = engine.writer();

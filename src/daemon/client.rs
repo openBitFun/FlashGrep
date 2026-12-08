@@ -177,6 +177,9 @@ impl DaemonClient {
 
     fn connect(&self) -> Result<DaemonConnection> {
         let stream = TcpStream::connect(&self.addr)?;
+        // Requests and responses are small and alternate, which is the pattern Nagle
+        // delays: one request per connection should not wait for an ACK to be piggybacked.
+        stream.set_nodelay(true)?;
         if let Some(timeout) = self.io_timeout {
             stream.set_read_timeout(Some(timeout))?;
             stream.set_write_timeout(Some(timeout))?;

@@ -8,6 +8,15 @@ on:
         type: choice
         default: '0'
         options: ['0', '30', '120', '240']
+      coldstart_runs:
+        description: MCP cold-start A/B runs per cell (0 disables)
+        type: choice
+        default: '0'
+        options: ['0', '5', '10']
+      coldstart_before_ref:
+        description: Baseline ref for mcp/server.js (empty = current server only)
+        type: string
+        default: ''
   push:
     branches:
       - main
@@ -36,6 +45,62 @@ jobs:
         env:
           FLASHGREP_SOAK_MINUTES: ${{ inputs.soak_minutes }}
         run: python scripts/test-crate-consumer.py --soak
+
+  mcp-coldstart:
+    if: github.event_name == 'workflow_dispatch' && inputs.coldstart_runs != '0'
+    name: mcp-coldstart (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 18
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+
+      - name: Build the release binary
+        run: cargo build --locked --release --bin flashgrep
+
+      - name: Measure the cold-start first call
+        shell: bash
+        env:
+          # A cold start costs more on Windows, so the sweep there uses fewer
+          # samples per cell instead of running past the job timeout. Every
+          # column is a median of its own samples; nothing is pooled.
+          COLDSTART_RUNS: ${{ matrix.os == 'windows-latest' && '3' || inputs.coldstart_runs }}
+          COLDSTART_BEFORE_REF: ${{ inputs.coldstart_before_ref }}
+          COLDSTART_SUMMARY_TITLE: cold-start first call (${{ matrix.os }}, ${{ matrix.os == 'windows-latest' && '3' || inputs.coldstart_runs }} runs per cell)
+        run: |
+          args=(--runs "${COLDSTART_RUNS}" --summary-title "${COLDSTART_SUMMARY_TITLE}")
+          if [ -n "${COLDSTART_BEFORE_REF}" ]; then
+            args+=(--before-ref "${COLDSTART_BEFORE_REF}")
+          fi
+          python scripts/bench-mcp-coldstart.py "${args[@]}"
 
   rust-checks:
     name: rust-checks (${{ matrix.os }})

@@ -6,7 +6,7 @@ use std::{
     net::TcpStream,
     process::Command,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tempfile::tempdir;
@@ -73,6 +73,60 @@ fn serve_writes_and_removes_state_file() {
         .expect("shutdown should succeed");
     handle.join().expect("server thread should join");
     assert!(!state_file.exists());
+}
+
+#[test]
+fn a_new_connection_is_answered_without_waiting_for_a_poll() {
+    if !supports_tcp_server_tests() {
+        return;
+    }
+    let temp = tempdir().expect("temp dir should succeed");
+    let state_file = temp.path().join("daemon-state.json");
+    let handle = thread::spawn({
+        let state_file = state_file.clone();
+        move || {
+            serve(ServerOptions {
+                bind_addr: "127.0.0.1:0".into(),
+                state_file: Some(state_file),
+                stdio: false,
+            })
+            .expect("serve should succeed");
+        }
+    });
+    let addr = {
+        let mut record = None;
+        for _ in 0..100 {
+            if let Ok(current) = read_state_file(&state_file) {
+                record = Some(current);
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        record.expect("state file should appear").addr
+    };
+
+    // A ping on a connection nobody has used yet touches no repo and no index, so what it
+    // costs is the daemon noticing the connection. The accept loop used to poll with a
+    // 50 ms sleep, which is what this measures: the median of five fresh connections.
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        let client = DaemonClient::new(addr.clone());
+        let started = Instant::now();
+        client.send(Request::Ping).expect("ping should succeed");
+        samples.push(started.elapsed());
+    }
+    samples.sort_unstable();
+    let median = samples[samples.len() / 2];
+    assert!(
+        median < Duration::from_millis(20),
+        "a fresh connection took {median:?} to answer a ping; the accept loop is waiting \
+         out a poll instead of blocking in accept"
+    );
+
+    DaemonClient::new(addr)
+        .send(Request::Shutdown)
+        .expect("shutdown should succeed");
+    handle.join().expect("server thread should join");
 }
 
 #[test]

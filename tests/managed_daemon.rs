@@ -232,6 +232,72 @@ fn managed_client_reuses_single_daemon_under_concurrent_ensure() {
         .expect("shutdown should succeed");
 }
 
+/// A cold `connect_stream` starts one daemon, not one per retry.
+///
+/// The connect holds the startup lock until the daemon answers. It used to release the lock
+/// at the end of every pass, so the next pass could spawn a second daemon while the first was
+/// still binding; the loser's state file was overwritten and nothing could shut it down again,
+/// which leaked a process per cold start and paid for a second process start. Counting spawns
+/// through a wrapper keeps that visible on the platforms the wrapper runs on.
+#[cfg(unix)]
+#[test]
+fn managed_connect_spawns_one_daemon_for_a_cold_workspace() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !supports_managed_daemon_tests() {
+        return;
+    }
+    let temp = tempdir().expect("temp dir should succeed");
+    let repo_path = temp.path().join("repo");
+    fs::create_dir_all(&repo_path).expect("repo dir should succeed");
+    fs::write(repo_path.join("main.rs"), "const NAME: &str = \"COLD\";\n")
+        .expect("write should succeed");
+    ensure_git_repo_with_head(&repo_path);
+
+    let spawn_log = temp.path().join("spawns.log");
+    let wrapper = temp.path().join("daemon-wrapper.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf 'spawn\\n' >> '{}'\nexec '{}' \"$@\"\n",
+            spawn_log.display(),
+            env!("CARGO_BIN_EXE_flashgrep"),
+        ),
+    )
+    .expect("wrapper should be written");
+    let mut permissions = fs::metadata(&wrapper)
+        .expect("wrapper metadata should be available")
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&wrapper, permissions).expect("wrapper should be executable");
+
+    let managed = ManagedDaemonClient::new().with_daemon_program(wrapper.into_os_string());
+    let open_params = OpenRepoParams {
+        repo_path,
+        storage_root: None,
+        config: RepoConfig::default(),
+        refresh: Default::default(),
+    };
+    let (_stream, _opened) = managed
+        .connect_stream(&open_params)
+        .expect("cold connect should start a daemon");
+
+    let opened = managed
+        .open_repo(open_params)
+        .expect("the daemon the connect started should answer");
+    let spawns = fs::read_to_string(&spawn_log).expect("spawn log should be readable");
+    let client = DaemonClient::new(opened.addr);
+    client
+        .send(flashgrep::daemon::protocol::Request::Shutdown)
+        .expect("shutdown should succeed");
+
+    assert_eq!(
+        spawns.lines().count(),
+        1,
+        "a cold connect should start exactly one daemon, spawned: {spawns}"
+    );
+}
+
 #[test]
 fn managed_state_file_uses_git_root_for_repo_subdirectory() {
     let temp = tempdir().expect("temp dir should succeed");
@@ -268,6 +334,58 @@ fn managed_state_file_uses_git_root_for_repo_subdirectory() {
             .join(".flashgrep-index-engine")
             .join("daemon-state.json")
     );
+}
+
+#[test]
+fn managed_subdirectory_request_reuses_the_root_daemon() {
+    if !supports_managed_daemon_tests() {
+        return;
+    }
+    let temp = tempdir().expect("temp dir should succeed");
+    let repo_path = temp.path().join("repo");
+    let src_path = repo_path.join("src");
+    fs::create_dir_all(&src_path).expect("repo dir should succeed");
+    fs::write(
+        src_path.join("lib.rs"),
+        "pub const NAME: &str = \"SUBDIR\";\n",
+    )
+    .expect("write should succeed");
+    ensure_git_repo_with_head(&repo_path);
+
+    let managed = ManagedDaemonClient::new().with_daemon_program(env!("CARGO_BIN_EXE_flashgrep"));
+    let root = managed
+        .ensure_repo(EnsureRepoParams {
+            repo_path: repo_path.clone(),
+            storage_root: None,
+            config: RepoConfig::default(),
+            refresh: Default::default(),
+        })
+        .expect("root ensure should succeed");
+    let subdir = managed
+        .ensure_repo(EnsureRepoParams {
+            repo_path: src_path.clone(),
+            storage_root: None,
+            config: RepoConfig::default(),
+            refresh: Default::default(),
+        })
+        .expect("subdirectory ensure should succeed");
+
+    assert_eq!(subdir.addr, root.addr, "one daemon serves the worktree");
+    assert_eq!(subdir.repo_id, root.repo_id);
+    assert_eq!(
+        root.repo_id,
+        fs::canonicalize(&repo_path)
+            .expect("repo should canonicalize")
+            .to_string_lossy()
+    );
+    assert!(
+        !src_path.join(".flashgrep-index-engine").exists(),
+        "a subdirectory request must not create a second workspace"
+    );
+
+    DaemonClient::new(root.addr)
+        .send(flashgrep::daemon::protocol::Request::Shutdown)
+        .expect("shutdown should succeed");
 }
 
 #[test]
@@ -370,6 +488,116 @@ fn managed_client_can_open_without_ensuring_index() {
     ));
 
     let client = DaemonClient::new(opened.addr);
+    client
+        .send(flashgrep::daemon::protocol::Request::Shutdown)
+        .expect("shutdown should succeed");
+}
+
+#[test]
+fn warm_restart_serves_the_restored_view_and_then_settles() {
+    if !supports_managed_daemon_tests() {
+        return;
+    }
+    let temp = tempdir().expect("temp dir should succeed");
+    let repo_path = temp.path().join("repo");
+    fs::create_dir_all(&repo_path).expect("repo dir should succeed");
+    fs::write(repo_path.join("main.rs"), "const NAME: &str = \"HELLO\";\n")
+        .expect("write should succeed");
+    ensure_git_repo_with_head(&repo_path);
+
+    let params = EnsureRepoParams {
+        repo_path: repo_path.clone(),
+        storage_root: None,
+        config: RepoConfig::default(),
+        refresh: Default::default(),
+    };
+    let managed = ManagedDaemonClient::new().with_daemon_program(env!("CARGO_BIN_EXE_flashgrep"));
+    let first = managed
+        .ensure_repo(params.clone())
+        .expect("first ensure should succeed");
+    let first_view = first.status.view.expect("a built repo has a view");
+    assert!(
+        matches!(first_view.probe_interval_ms, 100 | 300_000),
+        "the cadence is the watcher backstop or the poll fallback, got {}",
+        first_view.probe_interval_ms
+    );
+    DaemonClient::new(first.addr)
+        .send(flashgrep::daemon::protocol::Request::Shutdown)
+        .expect("shutdown should succeed");
+
+    // Second daemon on the same storage: the index is published, so the view comes off
+    // disk and the worktree walk is owed rather than paid before the first answer.
+    let restarted = managed
+        .ensure_repo(params.clone())
+        .expect("restart should succeed");
+    assert_eq!(restarted.indexed_docs, None);
+    let restarted_view = restarted.status.view.expect("a restored repo has a view");
+    if restarted_view.view_age_ms.is_none() {
+        assert!(
+            restarted_view.refreshing,
+            "a view with no age is a restored view whose probe is still owed"
+        );
+    }
+
+    let client = DaemonClient::new(restarted.addr.clone());
+    let search = |client: &DaemonClient| {
+        client
+            .search(SearchParams {
+                repo_id: restarted.repo_id.clone(),
+                query: QuerySpec {
+                    freshness: Default::default(),
+                    pattern: "HELLO".into(),
+                    patterns: Vec::new(),
+                    case_insensitive: false,
+                    multiline: false,
+                    dot_matches_new_line: false,
+                    fixed_strings: false,
+                    word_regexp: false,
+                    line_regexp: false,
+                    top_k_tokens: 6,
+                    max_count: None,
+                    global_max_results: None,
+                    search_mode: flashgrep::daemon::protocol::SearchModeConfig::CountOnly,
+                },
+                scope: PathScope::default(),
+            })
+            .expect("search should succeed")
+    };
+    match search(&client) {
+        flashgrep::daemon::protocol::Response::SearchCompleted {
+            backend, results, ..
+        } => {
+            assert!(
+                !matches!(
+                    backend,
+                    flashgrep::daemon::protocol::SearchBackend::ScanFallback
+                ),
+                "a warm start answers from the restored view, not a scan"
+            );
+            assert_eq!(results.matched_lines, 1);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    let settled = (0..400)
+        .find_map(|_| {
+            match client
+                .get_repo_status(restarted.repo_id.clone())
+                .expect("status should succeed")
+            {
+                flashgrep::daemon::protocol::Response::RepoStatus { status } => status
+                    .view
+                    .filter(|view| !view.refreshing && view.view_age_ms.is_some()),
+                other => panic!("unexpected response: {other:?}"),
+            }
+            .or_else(|| {
+                thread::sleep(std::time::Duration::from_millis(20));
+                None
+            })
+        })
+        .expect("the owed probe should land");
+    assert!(settled.probe_interval_ms > 0);
+
     client
         .send(flashgrep::daemon::protocol::Request::Shutdown)
         .expect("shutdown should succeed");

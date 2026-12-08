@@ -22,8 +22,12 @@ const MAINTENANCE_REASON_OVERLAY_MERGE: u32 = 1 << 0;
 const MAINTENANCE_REASON_WORKSPACE_POLL: u32 = 1 << 1;
 pub(super) const GIT_WORKSPACE_EVENT_RETRY_DELAY: Duration = Duration::from_millis(50);
 pub(super) const LOCKED_PATH_RETRY_DELAY: Duration = Duration::from_secs(1);
-const GIT_WORKSPACE_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
-const GIT_WORKSPACE_POLL_FALLBACK_INTERVAL: Duration = Duration::from_millis(100);
+/// The daemon's probe interval with a worktree watcher active: events wake the probe, so
+/// the timer is only a backstop for the events the watcher cannot see.
+const WORKSPACE_PROBE_INTERVAL_WITH_WATCHER: Duration = Duration::from_secs(300);
+/// The daemon's probe interval without a watcher: polling is the only signal, so the probe
+/// runs on the same order as an interactive edit.
+const WORKSPACE_PROBE_INTERVAL_POLL_FALLBACK: Duration = Duration::from_millis(100);
 /// Retry cadence for probing a repo stranded in a transient or degraded phase.
 /// Deliberately slower than the regular poll so a repo that cannot recover
 /// retries steadily instead of spinning.
@@ -272,11 +276,19 @@ impl RepoRuntime {
         condvar.notify_all();
     }
 
+    /// The daemon's `probe_interval`: how long the view a search answers from may stand
+    /// before the worktree is walked again.
+    ///
+    /// This is the same axis the in-process facade exposes as
+    /// `WorkspaceIndexOptions::probe_interval`, resolved from what the daemon has instead
+    /// of from an option: a watcher turns the walk into an event response with a slow
+    /// backstop, no watcher leaves polling as the only signal. `RepoStatus::view` reports
+    /// the resolved value so a client can bound its own staleness.
     pub(super) fn workspace_probe_interval(&self) -> Duration {
         if self.workspace_watcher_active() {
-            GIT_WORKSPACE_RECONCILE_INTERVAL
+            WORKSPACE_PROBE_INTERVAL_WITH_WATCHER
         } else {
-            GIT_WORKSPACE_POLL_FALLBACK_INTERVAL
+            WORKSPACE_PROBE_INTERVAL_POLL_FALLBACK
         }
     }
 

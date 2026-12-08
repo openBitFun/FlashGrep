@@ -29,8 +29,10 @@ use crate::{
 };
 
 use super::{
+    protocol::RepoConfig,
     rg_backend::{run_rg_glob, run_rg_search},
     service::ServiceNotificationEvent,
+    workspace_location::{resolve_repo_config, ResolvedRepoConfig},
 };
 mod base;
 mod catalog;
@@ -39,6 +41,7 @@ mod maintenance;
 mod membership;
 mod observations;
 mod overlay;
+pub(crate) mod phases;
 mod progress_state;
 mod query;
 mod status;
@@ -127,6 +130,9 @@ pub struct RepoStatus {
     /// Only the next maintenance task of the same kind clears this one.
     pub last_maintenance_error: Option<String>,
     pub overlay: Option<WorkspaceOverlayStatus>,
+    /// How old the view behind this status is, in the terms the in-process facade reports
+    /// as `WorkspaceViewFreshness`. Absent until the repo has a base snapshot to serve.
+    pub view: Option<crate::daemon::protocol::RepoViewAge>,
 }
 
 #[derive(Debug, Clone)]
@@ -264,6 +270,17 @@ impl RepoManager {
             next_task_id: AtomicU64::new(0),
             notifier,
         }
+    }
+
+    /// Resolves a request's workspace by walking to its worktree root, which costs `stat`
+    /// calls rather than a spawn, so every open resolves instead of remembering.
+    pub(super) fn resolve_repo_config(
+        &self,
+        repo_path: PathBuf,
+        storage_root: Option<PathBuf>,
+        config: RepoConfig,
+    ) -> Result<ResolvedRepoConfig> {
+        resolve_repo_config(repo_path, storage_root, config)
     }
 
     pub fn open_repo(&self, request: OpenRepoRequest) -> Result<RepoStatus> {

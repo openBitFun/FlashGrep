@@ -116,6 +116,9 @@ impl SegmentStore for StagedSegmentStore {
         }
         self.disk.open_segment(id)
     }
+    fn attach_manifest(&self, manifest: &crate::index_engine::manifest::Manifest) -> Result<()> {
+        self.disk.attach_manifest(manifest)
+    }
     fn persist_segment(&self, id: &SegmentId) -> Result<()> {
         let _serial = self
             .persistence

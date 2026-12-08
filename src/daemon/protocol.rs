@@ -553,6 +553,12 @@ pub struct RepoStatus {
     pub last_maintenance_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay: Option<WorkspaceOverlayStatus>,
+    /// How old the view behind this status is, in the terms the in-process facade
+    /// reports as `WorkspaceViewFreshness`.
+    ///
+    /// Defaulted so a daemon whose protocol predates the field still decodes a status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<RepoViewAge>,
 }
 
 /// Session-local work revisions, not file counts or a guarantee against missed notifications.
@@ -573,6 +579,27 @@ pub enum RepoPhase {
     ReadyDirty,
     RebuildingBaseSnapshot,
     Degraded,
+}
+
+/// How old the view a response was served from is.
+///
+/// The in-process facade reports the same three facts as `WorkspaceViewFreshness`: the
+/// cadence the owner re-probes its input at, the age of the answer's view, and whether a
+/// refresh is already running behind it. `RepoPhase::ReadyClean`/`ReadyDirty` say what the
+/// view reflects; this says how far behind it is.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct RepoViewAge {
+    /// Cadence the repo probes the worktree at: `300 s` while a worktree watcher is
+    /// active, because events drive the probe, and the `100 ms` poll fallback otherwise.
+    pub probe_interval_ms: u64,
+    /// Age of the last reconcile this daemon finished.
+    ///
+    /// Absent when the view was restored from disk and no reconcile has landed yet: the
+    /// data is there, its age is not, and `refreshing` says a probe is on its way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_age_ms: Option<u64>,
+    /// A worktree probe is queued or running behind this status.
+    pub refreshing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

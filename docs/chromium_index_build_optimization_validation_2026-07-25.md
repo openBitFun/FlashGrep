@@ -147,8 +147,12 @@ The shard-count matrix used the same Chromium H0 and `FLASHGREP_BASE_SNAPSHOT_LO
 | 16 | 70.83 s | 445,491 | portable default |
 
 Ten shards matches this host's measured worker count, but that is not a portable optimization.
-The fixed 16-shard assignment remains so indexes can be reused across machines; runtime worker
+The 16-shard assignment was kept so indexes can be reused across machines; runtime worker
 scheduling and memory controls are the portable tuning points.
+
+> The count is no longer fixed at 16: it is derived from corpus size, which is also host-independent
+> and leaves a 2.5 GB Chromium base at 16 shards. See "What the shard count costs" in
+> [`docs/index_complexity_bounds.md`](index_complexity_bounds.md).
 
 Raising the in-memory posting threshold from 128 MiB to 192 MiB was rejected. With ten shards the
 same H0 build regressed from 63.84 s to 71.32 s, and per-shard finish times rose to 9-11 s. The

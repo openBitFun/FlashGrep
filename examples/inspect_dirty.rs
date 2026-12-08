@@ -33,6 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             min_sparse_len: 3,
             max_sparse_len: 8,
         },
+        ..Default::default()
     })?;
 
     let status = workspace.status()?;
