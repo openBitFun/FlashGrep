@@ -86,3 +86,44 @@ fn git_workspace_status_skips_new_files_that_cannot_enter_the_index() {
     assert_eq!(dirty.deleted_files, Vec::<String>::new());
     assert_eq!(dirty.new_files, vec![encoded]);
 }
+
+#[test]
+fn ignored_directory_keeps_only_tracked_files_in_the_workspace() {
+    let repo = TestRepo::new();
+    repo.init_git();
+    let tracked = repo.write("dll_hash/dll_hash.cc", "int DllNameToHash();\n");
+    repo.commit_all("track source");
+    repo.write(".gitignore", "dll_hash/\n");
+    repo.commit_all("ignore generated siblings");
+    repo.build();
+    repo.write("dll_hash/generated.cc", "int DllNameToHash();\n");
+
+    let workspace = WorkspaceIndex::open(repo.build_config().into()).unwrap();
+    assert!(workspace.diff_against_worktree().unwrap().is_empty());
+    assert_eq!(
+        workspace
+            .search(&query("DllNameToHash"))
+            .unwrap()
+            .matched_lines,
+        1
+    );
+
+    repo.write("dll_hash/dll_hash.cc", "int ChangedHash();\n");
+    assert_eq!(
+        workspace.diff_against_worktree().unwrap().modified_files,
+        [tracked.to_string_lossy()]
+    );
+    workspace.refresh_workspace_view().unwrap();
+    assert_eq!(
+        workspace
+            .search(&query("ChangedHash"))
+            .unwrap()
+            .matched_lines,
+        1
+    );
+    fs::remove_file(&tracked).unwrap();
+    assert_eq!(
+        workspace.diff_against_worktree().unwrap().deleted_files,
+        [tracked.to_string_lossy()]
+    );
+}

@@ -184,7 +184,7 @@ impl RepoRuntime {
             return;
         }
         if self.build_config.git_mode == crate::config::GitMode::Auto {
-            if let Some(index) = super::membership::git_index_path(&repo_path) {
+            if let Some(index) = crate::git_snapshot::git_index_path(&repo_path) {
                 if let Some(directory) = index.parent().filter(|p| !p.starts_with(&repo_path)) {
                     if let Err(error) = watcher.watch(directory, RecursiveMode::NonRecursive) {
                         eprintln!("flashgrep[watch][warn] Git metadata watch unavailable for {}: {error}; periodic reconciliation remains enabled", directory.display());
@@ -340,7 +340,7 @@ impl RepoRuntime {
             self.build_config.repo_path.join(path)
         };
         if self.build_config.git_mode == crate::config::GitMode::Auto {
-            if let Some(index) = super::membership::git_index_path(&self.build_config.repo_path) {
+            if let Some(index) = crate::git_snapshot::git_index_path(&self.build_config.repo_path) {
                 if path == index
                     || index
                         .parent()
