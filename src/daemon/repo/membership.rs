@@ -3,7 +3,7 @@
 use super::RepoRuntime;
 use crate::{
     error::{AppError, Result},
-    path_utils::normalize_lexical_path,
+    git_snapshot::{git_index_path, tracked_worktree_paths},
 };
 use std::{
     collections::BTreeSet,
@@ -27,16 +27,6 @@ pub(super) struct GitMembershipCache {
     stamp: Option<IndexStamp>,
     paths: Arc<BTreeSet<String>>,
     initialized: bool,
-}
-
-pub(super) fn git_index_path(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
-    if dot_git.is_dir() {
-        return Some(dot_git.join("index"));
-    }
-    let contents = fs::read_to_string(dot_git).ok()?;
-    let directory = Path::new(contents.trim().strip_prefix("gitdir:")?.trim());
-    Some(normalize_lexical_path(&root.join(directory).join("index")))
 }
 
 fn stamp(path: &Path) -> Result<Option<IndexStamp>> {
@@ -78,33 +68,13 @@ impl RepoRuntime {
         let paths = if let Some(index_path) = &index_path {
             // A replaced index must not get cached under the identity read before
             // ls-files. Leave pending discovery retryable if Git is still mutating.
-            let output = crate::process::command("git")
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .arg("-C")
-                .arg(&self.build_config.repo_path)
-                .args(["ls-files", "--cached", "-z"])
-                .output()?;
-            if !output.status.success() {
-                return Err(AppError::InvalidIndex(format!(
-                    "could not read Git membership: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                )));
-            }
+            let paths = tracked_worktree_paths(&self.build_config.repo_path)?;
             if stamp(index_path)? != current_stamp {
                 return Err(AppError::InvalidIndex(
                     "Git index changed while reading membership; retry discovery".into(),
                 ));
             }
-            output
-                .stdout
-                .split(|byte| *byte == 0)
-                .filter(|path| !path.is_empty())
-                .map(|path| {
-                    std::str::from_utf8(path)
-                        .map(str::to_owned)
-                        .map_err(|_| AppError::InvalidIndex("Git member path is not UTF-8".into()))
-                })
-                .collect::<Result<BTreeSet<_>>>()?
+            paths
         } else {
             BTreeSet::new()
         };

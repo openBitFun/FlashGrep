@@ -69,7 +69,14 @@ pub(crate) fn workspace_path_is_eligible(
 }
 
 pub fn scan_repository(config: &BuildConfig) -> Result<Vec<RepositoryFile>> {
-    scan_paths(
+    scan_repository_with_filter(config, None)
+}
+
+pub(crate) fn scan_repository_with_filter(
+    config: &BuildConfig,
+    filter: Option<&PathFilter>,
+) -> Result<Vec<RepositoryFile>> {
+    let mut files = scan_paths(
         std::slice::from_ref(&config.repo_path),
         Some(&config.storage_root),
         ScanOptions {
@@ -79,8 +86,49 @@ pub fn scan_repository(config: &BuildConfig) -> Result<Vec<RepositoryFile>> {
             max_depth: None,
             ignore_files: Vec::new(),
         },
-        None,
-    )
+        filter,
+    )?;
+    if config.git_mode == crate::config::GitMode::Filesystem
+        || config.corpus_mode != CorpusMode::RespectIgnore
+        || !config
+            .repo_path
+            .ancestors()
+            .find_map(crate::git_snapshot::git_index_path)
+            .is_some_and(|index| index.is_file())
+    {
+        return Ok(files);
+    }
+
+    // Ignore rules can hide a whole directory that still contains tracked files.
+    let walked: std::collections::HashSet<_> =
+        files.iter().map(|file| file.path.as_path()).collect();
+    let mut extra = Vec::new();
+    for relative in crate::git_snapshot::tracked_worktree_paths(&config.repo_path)? {
+        let path = resolve_repo_path(&config.repo_path, &relative);
+        if walked.contains(path.as_path())
+            || !workspace_path_is_eligible(
+                &config.repo_path,
+                &path,
+                Some(&config.storage_root),
+                config.include_hidden,
+            )
+            || filter.is_some_and(|filter| !filter.matches_file(&path))
+        {
+            continue;
+        }
+        if let Some(metadata) = workspace_file_metadata(&config.repo_path, &path)? {
+            if let Some(file) = repository_file_from_metadata(
+                &path,
+                metadata,
+                files.len() + extra.len(),
+                config.max_file_size,
+            ) {
+                extra.push(file);
+            }
+        }
+    }
+    files.extend(extra);
+    Ok(files)
 }
 
 pub fn read_text_file(path: &std::path::Path) -> Result<Option<String>> {
@@ -298,9 +346,22 @@ pub(crate) fn repository_file(
     ordinal: usize,
     max_file_size: u64,
 ) -> Result<Option<RepositoryFile>> {
-    let metadata = fs::metadata(path)?;
+    Ok(repository_file_from_metadata(
+        path,
+        fs::metadata(path)?,
+        ordinal,
+        max_file_size,
+    ))
+}
+
+fn repository_file_from_metadata(
+    path: &Path,
+    metadata: fs::Metadata,
+    ordinal: usize,
+    max_file_size: u64,
+) -> Option<RepositoryFile> {
     if !metadata.is_file() || metadata.len() > max_file_size {
-        return Ok(None);
+        return None;
     }
 
     let mtime_nanos = metadata
@@ -310,12 +371,12 @@ pub(crate) fn repository_file(
         .map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
         .unwrap_or_default();
 
-    Ok(Some(RepositoryFile {
+    Some(RepositoryFile {
         ordinal,
         path: normalize_lexical_path(path),
         size: metadata.len(),
         mtime_nanos,
-    }))
+    })
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {
