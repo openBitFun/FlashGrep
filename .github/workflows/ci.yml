@@ -55,5 +55,10 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets --all-features
 
+      - name: Build the daemon used by benchmark tests
+        run: cargo build --locked --all-features --bin flashgrep
+
       - name: Run tests
+        env:
+          CARGO_BIN_EXE_flashgrep: ${{ github.workspace }}/target/debug/flashgrep
         run: cargo test --locked --all-targets --all-features
