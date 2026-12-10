@@ -350,6 +350,12 @@ Issues, benchmark reports, protocol improvements, and pull requests are welcome.
 
 FlashGrep is maintained as part of the openBitFun open-source community. See the organization repositories and contribution guidance at [github.com/openBitFun](https://github.com/openBitFun).
 
+To credit OpenBitFun on a commit it helped write, leave a blank line at the end of the commit message and add this Git trailer:
+
+```text
+Co-authored-by: OpenBitFun <318544290+bitfun-ai@users.noreply.github.com>
+```
+
 ## License
 
 FlashGrep is released under the [MIT License](LICENSE). Third-party dependencies retain their respective licenses.
