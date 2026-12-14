@@ -285,10 +285,8 @@ impl RepoManager {
 
     pub fn open_repo(&self, request: OpenRepoRequest) -> Result<RepoStatus> {
         let build_config = request.build_config.normalized()?;
-        if build_config.git_mode == crate::config::GitMode::Auto {
-            crate::gitignore::ensure_storage_root_ignored(&build_config)?;
-        }
         claim_workspace_storage_root(&build_config)?;
+        crate::gitignore::ensure_storage_root_ignored(&build_config)?;
         let repo_id = build_config.repo_path.to_string_lossy().into_owned();
         self.with_repo_open_lock(&repo_id, || {
             self.open_repo_locked(repo_id.clone(), build_config, request.refresh_policy)
