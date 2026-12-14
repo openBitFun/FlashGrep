@@ -37,15 +37,22 @@ fn replace_file_once(source: &Path, destination: &Path) -> io::Result<()> {
         ) -> i32;
     }
 
-    fn encode_wide(path: &Path) -> Vec<u16> {
-        path.as_os_str()
+    // Like std::fs, pass extended-length paths to Win32. Resolve the parent
+    // because the destination itself may not exist yet.
+    fn encode_wide(path: &Path) -> io::Result<Vec<u16>> {
+        let absolute = std::path::absolute(path)?;
+        let parent = absolute.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = absolute.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let extended = std::fs::canonicalize(parent)?.join(name);
+        Ok(extended
+            .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
-            .collect()
+            .collect())
     }
 
-    let source_wide = encode_wide(source);
-    let destination_wide = encode_wide(destination);
+    let source_wide = encode_wide(source)?;
+    let destination_wide = encode_wide(destination)?;
     let result = unsafe {
         MoveFileExW(
             source_wide.as_ptr(),

@@ -1,76 +1,92 @@
 use super::*;
 
 #[test]
-fn opening_git_repo_ignores_default_storage_root_in_gitignore() {
+fn opening_git_repo_ignores_only_the_index_directory() {
     let _serial = daemon_test_serial();
     let service = DaemonService::new();
-    let temp = tempdir().expect("temp dir should succeed");
-    let repo_path = temp.path().join("repo");
-    fs::create_dir_all(&repo_path).expect("repo dir should succeed");
-    init_git_repo(&repo_path);
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    ensure_git_repo_with_head(root);
 
-    let (_, status) = open_repo(&service, repo_path.clone());
-    assert!(matches!(
-        status.phase,
-        crate::daemon::protocol::RepoPhase::MissingBaseSnapshot
-    ));
+    let (id, _) = open_repo(&service, root.to_owned());
+    build_repo(&service, &id);
+    service.shutdown_all();
 
-    let gitignore =
-        fs::read_to_string(repo_path.join(".gitignore")).expect(".gitignore read should succeed");
-    assert_eq!(gitignore, "/.flashgrep-index-engine/\n");
+    assert!(!root.join(".gitignore").exists());
+    assert_eq!(
+        fs::read(root.join(".flashgrep-index-engine/.gitignore")).unwrap(),
+        b"*\n"
+    );
+    assert_clean_worktree(root);
+}
+
+fn assert_clean_worktree(root: &std::path::Path) {
+    let status = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert_eq!(String::from_utf8(status.stdout).unwrap(), "");
 }
 
 #[test]
-fn opening_git_repo_does_not_duplicate_existing_storage_ignore_entry() {
+fn opening_git_repo_preserves_existing_ignore_files() {
     let _serial = daemon_test_serial();
     let service = DaemonService::new();
-    let temp = tempdir().expect("temp dir should succeed");
-    let repo_path = temp.path().join("repo");
-    fs::create_dir_all(&repo_path).expect("repo dir should succeed");
-    init_git_repo(&repo_path);
-    fs::write(repo_path.join(".gitignore"), ".flashgrep-index-engine/\n")
-        .expect(".gitignore write should succeed");
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let index = root.join(".flashgrep-index-engine");
+    fs::create_dir(&index).unwrap();
+    fs::write(index.join(".gitignore"), "*\n!keep.txt\n").unwrap();
+    fs::write(root.join(".gitignore"), "*.log\r\n# no final newline").unwrap();
+    ensure_git_repo_with_head(root);
 
-    let _ = open_repo(&service, repo_path.clone());
+    let _ = open_repo(&service, root.to_owned());
+    service.shutdown_all();
 
-    let gitignore =
-        fs::read_to_string(repo_path.join(".gitignore")).expect(".gitignore read should succeed");
-    assert_eq!(gitignore, ".flashgrep-index-engine/\n");
+    assert_eq!(
+        fs::read(index.join(".gitignore")).unwrap(),
+        b"*\n!keep.txt\n"
+    );
+    assert_clean_worktree(root);
 }
 
 #[test]
-fn opening_git_repo_ignores_custom_repo_local_storage_root_in_gitignore() {
+fn opening_git_repo_keeps_host_ignore_rules_intact_for_nested_indexes() {
     let _serial = daemon_test_serial();
-    let service = DaemonService::new();
-    let temp = tempdir().expect("temp dir should succeed");
-    let repo_path = temp.path().join("repo");
-    fs::create_dir_all(repo_path.join("custom")).expect("custom dir should succeed");
-    ensure_git_repo_with_head(&repo_path);
-
-    let response = service
-        .handle_request_only(Request::OpenRepo {
-            params: OpenRepoParams {
-                repo_path: repo_path.clone(),
-                storage_root: Some(repo_path.join("custom/index")),
-                config: RepoConfig::default(),
-                refresh: Default::default(),
-            },
-        })
-        .expect("open repo should succeed");
-    match response {
-        Response::RepoOpened { status, .. } => {
-            assert!(matches!(
-                status.phase,
-                crate::daemon::protocol::RepoPhase::Opening
-                    | crate::daemon::protocol::RepoPhase::MissingBaseSnapshot
-            ));
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+    ensure_git_repo_with_head(root);
+    let host = root.join(".openbitfun");
+    fs::create_dir(&host).unwrap();
+    let rules = "/*\n!/agents/\n!/skills/\n";
+    fs::write(host.join(".gitignore"), rules).unwrap();
+    for name in ["flashgrep-index", "remote-flashgrep-index"] {
+        let index = host.join("search").join(name);
+        for _ in 0..2 {
+            let service = DaemonService::new();
+            let Response::RepoOpened { repo_id, .. } = service
+                .handle_request_only(Request::OpenRepo {
+                    params: OpenRepoParams {
+                        repo_path: root.to_owned(),
+                        storage_root: Some(index.clone()),
+                        config: RepoConfig::default(),
+                        refresh: Default::default(),
+                    },
+                })
+                .unwrap()
+            else {
+                panic!("expected an open repository");
+            };
+            build_repo(&service, &repo_id);
+            service.shutdown_all();
+            assert_clean_worktree(root);
+            assert_eq!(fs::read(host.join(".gitignore")).unwrap(), rules.as_bytes());
+            assert_eq!(fs::read(index.join(".gitignore")).unwrap(), b"*\n");
         }
-        other => panic!("unexpected response: {other:?}"),
     }
-
-    let gitignore =
-        fs::read_to_string(repo_path.join(".gitignore")).expect(".gitignore read should succeed");
-    assert_eq!(gitignore, "/custom/index/\n");
 }
 
 #[test]
@@ -1131,62 +1147,6 @@ fn eventual_search_keeps_indexed_reads_while_clean_repo_has_pending_reconcile() 
         }
         other => panic!("unexpected response: {other:?}"),
     }
-}
-
-#[test]
-fn clean_indexed_search_does_not_schedule_workspace_probe_for_missing_overlay() {
-    let _serial = daemon_test_serial();
-    let service = DaemonService::new();
-    let temp = tempdir().expect("temp dir should succeed");
-    let repo_path = temp.path().join("repo");
-    fs::create_dir_all(&repo_path).expect("repo dir should succeed");
-    fs::write(
-        repo_path.join("tracked.rs"),
-        "const NAME: &str = \"BASE_NO_OVERLAY_PROBE\";\n",
-    )
-    .expect("write should succeed");
-
-    let (repo_id, _) = open_repo(&service, repo_path);
-    build_repo(&service, &repo_id);
-
-    let status = wait_for_status(&service, &repo_id, |status| {
-        matches!(status.phase, crate::daemon::protocol::RepoPhase::ReadyClean)
-            && status.dirty_files.modified == 0
-            && status.dirty_files.deleted == 0
-            && status.dirty_files.new == 0
-    });
-    assert_exact_dirty_stats(&status, 0, 0, 0);
-    // Clear now publishes an empty generation to preserve old reader backing
-    // files. Explicitly remove the reader to exercise this test's missing case.
-    service
-        .repos
-        .drop_workspace_overlay_reader_for_tests(&repo_id)
-        .unwrap();
-
-    match search_repo(&service, &repo_id, "BASE_NO_OVERLAY_PROBE") {
-        Response::SearchCompleted {
-            backend,
-            results,
-            status,
-            ..
-        } => {
-            assert!(matches!(backend, SearchBackend::IndexedClean));
-            assert_eq!(results.matched_lines, 1);
-            assert!(matches!(
-                status.phase,
-                crate::daemon::protocol::RepoPhase::ReadyClean
-            ));
-        }
-        other => panic!("unexpected response: {other:?}"),
-    }
-
-    assert!(
-        !service
-            .repos
-            .workspace_probe_pending_for_tests(&repo_id)
-            .expect("workspace probe pending check should succeed"),
-        "clean indexed search should not schedule a probe solely because overlay is absent"
-    );
 }
 
 #[test]

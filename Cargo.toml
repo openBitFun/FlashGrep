@@ -1,6 +1,6 @@
 [package]
 name = "flashgrep"
-version = "0.2.20"
+version = "0.2.22"
 edition = "2021"
 rust-version = "1.89"
 description = "Fast indexed code search for large repositories and coding agents"
@@ -43,13 +43,12 @@ regex-automata = "0.4.14"
 regex-syntax = "0.8.10"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
+sha2 = "0.10.9"
 sysinfo = "0.37.2"
+tempfile = "3.14.0"
 thiserror = "2.0.11"
 walkdir = "2.5.0"
 zstd = "0.13.3"
-
-[dev-dependencies]
-tempfile = "3.14.0"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -65,3 +64,6 @@ unimplemented = "warn"
 unnested_or_patterns = "warn"
 unnecessary_wraps = "warn"
 unwrap_used = "warn"
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }

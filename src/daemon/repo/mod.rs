@@ -29,8 +29,10 @@ use crate::{
 };
 
 use super::{
+    protocol::RepoConfig,
     rg_backend::{run_rg_glob, run_rg_search},
     service::ServiceNotificationEvent,
+    workspace_location::{resolve_repo_config, ResolvedRepoConfig},
 };
 mod base;
 mod catalog;
@@ -39,6 +41,7 @@ mod maintenance;
 mod membership;
 mod observations;
 mod overlay;
+pub(crate) mod phases;
 mod progress_state;
 mod query;
 mod status;
@@ -127,6 +130,9 @@ pub struct RepoStatus {
     /// Only the next maintenance task of the same kind clears this one.
     pub last_maintenance_error: Option<String>,
     pub overlay: Option<WorkspaceOverlayStatus>,
+    /// How old the view behind this status is, in the terms the in-process facade reports
+    /// as `WorkspaceViewFreshness`. Absent until the repo has a base snapshot to serve.
+    pub view: Option<crate::daemon::protocol::RepoViewAge>,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +190,7 @@ pub struct RepoTaskStatus {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RepoRefreshPolicy {
+    pub disable_periodic_reconcile: bool,
     pub base_delta_max_segments: usize,
     pub base_delta_max_delete_segments: usize,
     pub base_delta_max_bytes_ratio: f64,
@@ -196,6 +203,7 @@ pub struct RepoRefreshPolicy {
 impl Default for RepoRefreshPolicy {
     fn default() -> Self {
         Self {
+            disable_periodic_reconcile: false,
             base_delta_max_segments: 8,
             base_delta_max_delete_segments: 8,
             base_delta_max_bytes_ratio: 0.10,
@@ -264,12 +272,21 @@ impl RepoManager {
         }
     }
 
+    /// Resolves a request's workspace by walking to its worktree root, which costs `stat`
+    /// calls rather than a spawn, so every open resolves instead of remembering.
+    pub(super) fn resolve_repo_config(
+        &self,
+        repo_path: PathBuf,
+        storage_root: Option<PathBuf>,
+        config: RepoConfig,
+    ) -> Result<ResolvedRepoConfig> {
+        resolve_repo_config(repo_path, storage_root, config)
+    }
+
     pub fn open_repo(&self, request: OpenRepoRequest) -> Result<RepoStatus> {
         let build_config = request.build_config.normalized()?;
-        if build_config.git_mode == crate::config::GitMode::Auto {
-            crate::gitignore::ensure_storage_root_ignored(&build_config)?;
-        }
         claim_workspace_storage_root(&build_config)?;
+        crate::gitignore::ensure_storage_root_ignored(&build_config)?;
         let repo_id = build_config.repo_path.to_string_lossy().into_owned();
         self.with_repo_open_lock(&repo_id, || {
             self.open_repo_locked(repo_id.clone(), build_config, request.refresh_policy)
@@ -503,22 +520,8 @@ impl RepoManager {
         let runtime = self.repo(repo_id)?;
         // Simulate loss of the engine instance, not a successful publication of
         // an empty overlay, which intentionally changes the published status.
-        self.drop_workspace_overlay_reader_for_tests(repo_id)?;
+        runtime.drop_workspace_overlay_reader_for_tests();
         runtime.mark_workspace_probe_pending();
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn drop_workspace_overlay_reader_for_tests(&self, repo_id: &str) -> Result<()> {
-        let runtime = self.repo(repo_id)?;
-        if let Some(old) = runtime
-            .workspace_overlay_engine
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            old.retire();
-        }
         Ok(())
     }
 
@@ -538,34 +541,6 @@ impl RepoManager {
             .repo(repo_id)?
             .diff_against_base_snapshot_event_paths(candidate_paths)?;
         Ok((dirty.modified.len(), dirty.deleted.len(), dirty.new.len()))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_overlay_publication_failpoint_for_tests(
-        &self,
-        repo_id: &str,
-        failpoint: OverlayPublicationFailpoint,
-    ) -> Result<()> {
-        let runtime = self.repo(repo_id)?;
-        let mut slot = match runtime.overlay_publication_failpoint.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *slot = Some(failpoint);
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn overlay_publication_failpoint_pending_for_tests(
-        &self,
-        repo_id: &str,
-    ) -> Result<bool> {
-        let runtime = self.repo(repo_id)?;
-        let slot = match runtime.overlay_publication_failpoint.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        Ok(slot.is_some())
     }
 
     #[cfg(test)]
@@ -641,6 +616,31 @@ impl RepoManager {
         let id = self.next_task_id.fetch_add(1, Ordering::Relaxed) + 1;
         format!("task-{id}")
     }
+}
+
+#[cfg(test)]
+pub(crate) fn interrupt_overlay_publication_for_tests(
+    config: BuildConfig,
+    failpoint: OverlayPublicationFailpoint,
+    edit: impl FnOnce(),
+) {
+    // No background publisher can consume the failpoint or repair the overlay
+    // before the next service opens the on-disk state.
+    let runtime = RepoRuntime::new(
+        config.repo_path.to_string_lossy().into_owned(),
+        config,
+        Default::default(),
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    runtime.build_base_snapshot().unwrap();
+    edit();
+    *runtime.overlay_publication_failpoint.lock().unwrap() = Some(failpoint);
+    let error = runtime.refresh(true).unwrap_err();
+    assert!(
+        matches!(error, AppError::Protocol(ref msg) if msg == "injected overlay publication interruption"),
+        "{failpoint:?}: {error}"
+    );
 }
 
 fn claim_workspace_storage_root(build_config: &BuildConfig) -> Result<()> {
@@ -866,6 +866,7 @@ struct RepoRuntime {
     base_delta_max_bytes_ratio: f64,
     base_head_cache_entries: usize,
 
+    disable_periodic_reconcile: bool,
     overlay_merge_min_delay: std::time::Duration,
     overlay_merge_retry_delay: std::time::Duration,
     notifier: Arc<dyn Fn(ServiceNotificationEvent) + Send + Sync>,
@@ -903,6 +904,7 @@ struct RepoState {
     overlay_head_commit: Option<String>,
     overlay_base_manifest_id: Option<String>,
     base_manifest_id: Option<String>,
+    cached_head_count: usize,
     base_delta_depth: u32,
     base_delta_bytes: u64,
     base_delete_segment_count: usize,
@@ -953,6 +955,7 @@ impl RepoRuntime {
         refresh_policy: &RepoRefreshPolicy,
     ) -> bool {
         self.build_config == *build_config
+            && self.disable_periodic_reconcile == refresh_policy.disable_periodic_reconcile
             && self.base_delta_max_segments == refresh_policy.base_delta_max_segments
             && self.base_delta_max_delete_segments == refresh_policy.base_delta_max_delete_segments
             && self.base_delta_max_bytes_ratio == refresh_policy.base_delta_max_bytes_ratio
@@ -995,6 +998,7 @@ impl RepoRuntime {
             workspace_discovery_lock: Mutex::new(()),
             #[cfg(test)]
             overlay_publication_failpoint: Mutex::new(None),
+            disable_periodic_reconcile: refresh_policy.disable_periodic_reconcile,
             base_delta_max_segments: refresh_policy.base_delta_max_segments,
             base_delta_max_delete_segments: refresh_policy.base_delta_max_delete_segments,
             base_delta_max_bytes_ratio: refresh_policy.base_delta_max_bytes_ratio,

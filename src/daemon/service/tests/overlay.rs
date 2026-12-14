@@ -17,34 +17,20 @@ fn overlay_publication_boundaries_recover_exactly_after_restart() {
         fs::write(&tracked, "const VALUE: &str = \"BOUNDARY_BASE\";\n")
             .expect("base write should succeed");
 
-        let service = DaemonService::new();
-        let (repo_id, _) = open_repo(&service, repo_path.clone());
-        build_repo(&service, &repo_id);
-        wait_for_status(&service, &repo_id, |status| {
-            matches!(status.phase, crate::daemon::protocol::RepoPhase::ReadyClean)
-        });
-
+        fs::write(repo_path.join(".gitignore"), "/.flashgrep-index-engine/\n").unwrap();
+        ensure_git_repo_with_head(&repo_path);
+        let config = crate::daemon::workspace_location::resolve_repo_config(
+            repo_path.clone(),
+            None,
+            RepoConfig::default(),
+        )
+        .unwrap();
         let marker = format!("BOUNDARY_DIRTY_{index}");
-        fs::write(&tracked, format!("const VALUE: &str = \"{marker}\";\n"))
-            .expect("dirty write should succeed");
-        service
-            .repos
-            .set_overlay_publication_failpoint_for_tests(&repo_id, failpoint)
-            .expect("failpoint should install");
-        // A publication interruption is now returned to the caller. A watcher
-        // may consume this failpoint first, in which case refresh repairs it.
-        let _ = service.handle_request_only(Request::RefreshRepo {
-            params: crate::daemon::protocol::RefreshRepoParams {
-                repo_id: repo_id.clone(),
-                force: true,
-            },
-        });
-        assert!(!service
-            .repos
-            .overlay_publication_failpoint_pending_for_tests(&repo_id)
-            .expect("failpoint state should be readable"));
-        service.shutdown_all();
-        drop(service);
+        crate::daemon::repo::interrupt_overlay_publication_for_tests(
+            config.build_config,
+            failpoint,
+            || fs::write(&tracked, format!("const VALUE: &str = \"{marker}\";\n")).unwrap(),
+        );
 
         let restarted = DaemonService::new();
         let (reopened_repo_id, _) = open_repo(&restarted, repo_path.clone());
@@ -95,45 +81,6 @@ fn refresh_workspace_rebuilds_workspace_overlay_engine() {
     assert_exact_dirty_stats(&status, 1, 0, 0);
 
     wait_for_workspace_overlay_match_count(&repo_path, "DIRTY_OVERLAY_ENGINE", 1);
-}
-
-#[test]
-fn no_change_refresh_preserves_published_overlay_artifacts() {
-    let _serial = daemon_test_serial();
-    let service = DaemonService::new();
-    let temp = tempdir().expect("temp dir should succeed");
-    let repo_path = temp.path().join("repo");
-    fs::create_dir_all(&repo_path).expect("repo dir should succeed");
-    let tracked = repo_path.join("tracked.rs");
-    fs::write(&tracked, "const NAME: &str = \"BASE\";\n").expect("write should succeed");
-    ensure_git_repo_with_head(&repo_path);
-
-    let (repo_id, _) = open_repo(&service, repo_path.clone());
-    build_repo(&service, &repo_id);
-    fs::write(&tracked, "const NAME: &str = \"PUBLISHED\";\n").expect("rewrite should succeed");
-    let _ = refresh_repo(&service, &repo_id, true);
-    let status = wait_for_status(&service, &repo_id, |status| {
-        status.dirty_files.modified == 1 && status.overlay.is_some()
-    });
-    let before_overlay = status.overlay.expect("overlay status");
-    let catalog_path = PathBuf::from(&status.storage_root).join("dirty-catalog.json");
-    let before_catalog = fs::read(&catalog_path).expect("read dirty catalog");
-
-    let after = refresh_repo(&service, &repo_id, true);
-    let after_overlay = after.overlay.expect("overlay status after refresh");
-    assert_eq!(
-        after_overlay.committed_seq_no,
-        before_overlay.committed_seq_no
-    );
-    assert_eq!(after_overlay.last_seq_no, before_overlay.last_seq_no);
-    assert_eq!(
-        after_overlay.active_segments,
-        before_overlay.active_segments
-    );
-    assert_eq!(
-        fs::read(catalog_path).expect("read catalog after refresh"),
-        before_catalog
-    );
 }
 
 #[test]
@@ -782,6 +729,24 @@ fn probe_tracks_new_text_files_inside_new_directory_without_extra_probe() {
     assert!(is_transition_or_indexed_workspace_backend(backend));
 }
 
+fn wait_for_probe_mode(path: &std::path::Path, expected: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let observed = loop {
+        let modes = fs::read_to_string(path).unwrap_or_default();
+        if modes.lines().any(|mode| mode == expected) || std::time::Instant::now() >= deadline {
+            break modes;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    unsafe {
+        std::env::remove_var("FLASHGREP_TEST_PROBE_MODE_FILE");
+    }
+    assert!(
+        observed.lines().any(|mode| mode == expected),
+        "expected {expected} probe in {observed:?}"
+    );
+}
+
 #[test]
 fn watcher_file_events_use_scoped_filesystem_probe() {
     let _serial = daemon_test_serial();
@@ -811,15 +776,7 @@ fn watcher_file_events_use_scoped_filesystem_probe() {
     assert!(is_transition_or_indexed_workspace_backend(backend));
     assert_exact_dirty_stats(&status, 1, 0, 0);
 
-    let probe_modes =
-        fs::read_to_string(&probe_mode_path).expect("probe mode log should be written");
-    unsafe {
-        std::env::remove_var("FLASHGREP_TEST_PROBE_MODE_FILE");
-    }
-    assert!(
-        probe_modes.lines().any(|line| line == "fast"),
-        "expected fast probe in {probe_modes:?}"
-    );
+    wait_for_probe_mode(&probe_mode_path, "fast");
 }
 
 #[test]
@@ -855,15 +812,7 @@ fn watcher_gitignore_events_trigger_full_filesystem_reconciliation() {
     assert!(is_transition_or_indexed_workspace_backend(backend));
     assert_exact_dirty_stats(&status, 0, 0, 1);
 
-    let probe_modes =
-        fs::read_to_string(&probe_mode_path).expect("probe mode log should be written");
-    unsafe {
-        std::env::remove_var("FLASHGREP_TEST_PROBE_MODE_FILE");
-    }
-    assert!(
-        probe_modes.lines().any(|line| line == "full"),
-        "expected full probe in {probe_modes:?}"
-    );
+    wait_for_probe_mode(&probe_mode_path, "full");
 }
 
 #[test]
@@ -1550,89 +1499,49 @@ fn watcher_reconciles_repeated_untracked_file_operation_sequences() {
         matches!(status.phase, crate::daemon::protocol::RepoPhase::ReadyClean)
     });
 
+    let check = |token, matches, new_files| {
+        wait_for_search_with_status(
+            &service,
+            &repo_id,
+            query(token),
+            vec![canonical_sequence_scope_path(&untracked)],
+            matches,
+            |status| {
+                let dirty = &status.dirty_files;
+                (dirty.modified, dirty.deleted, dirty.new) == (0, 0, new_files)
+            },
+        );
+    };
+
     remove_sequence_file(&untracked);
-    let status =
-        wait_for_scoped_token_count(&service, &repo_id, &untracked, "SEQ_UNTRACKED_ADD_1", 0);
-    assert_exact_dirty_stats(&status, 0, 0, 0);
+    check("SEQ_UNTRACKED_ADD_1", 0, 0);
 
     write_sequence_token(&untracked, "SEQ_UNTRACKED_ADD_1");
-    let status =
-        wait_for_scoped_token_count(&service, &repo_id, &untracked, "SEQ_UNTRACKED_ADD_1", 1);
-    assert_exact_dirty_stats(&status, 0, 0, 1);
+    check("SEQ_UNTRACKED_ADD_1", 1, 1);
 
     write_sequence_token(&untracked, "SEQ_UNTRACKED_ADD_2");
-    let status =
-        wait_for_scoped_token_count(&service, &repo_id, &untracked, "SEQ_UNTRACKED_ADD_1", 0);
-    assert_exact_dirty_stats(&status, 0, 0, 1);
-    let status =
-        wait_for_scoped_token_count(&service, &repo_id, &untracked, "SEQ_UNTRACKED_ADD_2", 1);
-    assert_exact_dirty_stats(&status, 0, 0, 1);
+    check("SEQ_UNTRACKED_ADD_1", 0, 1);
+    check("SEQ_UNTRACKED_ADD_2", 1, 1);
 
     remove_sequence_file(&untracked);
-    let status =
-        wait_for_scoped_token_count(&service, &repo_id, &untracked, "SEQ_UNTRACKED_ADD_2", 0);
-    assert_exact_dirty_stats(&status, 0, 0, 0);
+    check("SEQ_UNTRACKED_ADD_2", 0, 0);
 
     remove_sequence_file(&untracked);
-    let status =
-        wait_for_scoped_token_count(&service, &repo_id, &untracked, "SEQ_UNTRACKED_ADD_2", 0);
-    assert_exact_dirty_stats(&status, 0, 0, 0);
+    check("SEQ_UNTRACKED_ADD_2", 0, 0);
 
     write_sequence_token(&untracked, "SEQ_UNTRACKED_DELETE_ADD_1");
-    let status = wait_for_scoped_token_count(
-        &service,
-        &repo_id,
-        &untracked,
-        "SEQ_UNTRACKED_DELETE_ADD_1",
-        1,
-    );
-    assert_exact_dirty_stats(&status, 0, 0, 1);
+    check("SEQ_UNTRACKED_DELETE_ADD_1", 1, 1);
 
     write_sequence_token(&untracked, "SEQ_UNTRACKED_DELETE_ADD_2");
-    let status = wait_for_scoped_token_count(
-        &service,
-        &repo_id,
-        &untracked,
-        "SEQ_UNTRACKED_DELETE_ADD_1",
-        0,
-    );
-    assert_exact_dirty_stats(&status, 0, 0, 1);
-    let status = wait_for_scoped_token_count(
-        &service,
-        &repo_id,
-        &untracked,
-        "SEQ_UNTRACKED_DELETE_ADD_2",
-        1,
-    );
-    assert_exact_dirty_stats(&status, 0, 0, 1);
+    check("SEQ_UNTRACKED_DELETE_ADD_1", 0, 1);
+    check("SEQ_UNTRACKED_DELETE_ADD_2", 1, 1);
 
     remove_sequence_file(&untracked);
     write_sequence_token(&untracked, "SEQ_UNTRACKED_DELETE_WRITE_WRITE_1");
     write_sequence_token(&untracked, "SEQ_UNTRACKED_DELETE_WRITE_WRITE_2");
-    let status = wait_for_scoped_token_count(
-        &service,
-        &repo_id,
-        &untracked,
-        "SEQ_UNTRACKED_DELETE_ADD_2",
-        0,
-    );
-    assert_exact_dirty_stats(&status, 0, 0, 1);
-    let status = wait_for_scoped_token_count(
-        &service,
-        &repo_id,
-        &untracked,
-        "SEQ_UNTRACKED_DELETE_WRITE_WRITE_1",
-        0,
-    );
-    assert_exact_dirty_stats(&status, 0, 0, 1);
-    let status = wait_for_scoped_token_count(
-        &service,
-        &repo_id,
-        &untracked,
-        "SEQ_UNTRACKED_DELETE_WRITE_WRITE_2",
-        1,
-    );
-    assert_exact_dirty_stats(&status, 0, 0, 1);
+    check("SEQ_UNTRACKED_DELETE_ADD_2", 0, 1);
+    check("SEQ_UNTRACKED_DELETE_WRITE_WRITE_1", 0, 1);
+    check("SEQ_UNTRACKED_DELETE_WRITE_WRITE_2", 1, 1);
 }
 
 #[test]
@@ -1661,35 +1570,29 @@ fn watcher_reconciles_mixed_directory_operation_sequences() {
     remove_sequence_file(&first);
     write_sequence_token(&second, "SEQ_DIR_SECOND_MOD_1");
     write_sequence_token(&third, "SEQ_DIR_THIRD_NEW_1");
-    let _ = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_FIRST_BASE", 0);
-    let status = wait_for_dirty_stats(&service, &repo_id, 1, 1, 1);
-    assert_exact_dirty_stats(&status, 1, 1, 1);
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_1", 1);
-    assert_exact_dirty_stats(&status, 1, 1, 1);
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_THIRD_NEW_1", 1);
-    assert_exact_dirty_stats(&status, 1, 1, 1);
+    wait_for_dirty_stats(&service, &repo_id, 1, 1, 1);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_FIRST_BASE", 0);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_1", 1);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_THIRD_NEW_1", 1);
 
     write_sequence_token(&first, "SEQ_DIR_FIRST_BASE");
     write_sequence_token(&second, "SEQ_DIR_SECOND_MOD_2");
     remove_sequence_file(&third);
     write_sequence_token(&fourth, "SEQ_DIR_FOURTH_NEW_1");
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_FIRST_BASE", 1);
-    assert_exact_dirty_stats(&status, 1, 0, 1);
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_1", 0);
-    assert_exact_dirty_stats(&status, 1, 0, 1);
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_2", 1);
-    assert_exact_dirty_stats(&status, 1, 0, 1);
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_THIRD_NEW_1", 0);
-    assert_exact_dirty_stats(&status, 1, 0, 1);
+    // The watcher may publish these four filesystem operations in separate batches.
+    wait_for_dirty_stats(&service, &repo_id, 1, 0, 1);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_FIRST_BASE", 1);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_1", 0);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_2", 1);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_THIRD_NEW_1", 0);
     let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_FOURTH_NEW_1", 1);
     assert_exact_dirty_stats(&status, 1, 0, 1);
 
     write_sequence_token(&second, "SEQ_DIR_SECOND_BASE");
     remove_sequence_file(&fourth);
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_2", 0);
-    assert_exact_dirty_stats(&status, 0, 0, 0);
-    let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_BASE", 1);
-    assert_exact_dirty_stats(&status, 0, 0, 0);
+    wait_for_dirty_stats(&service, &repo_id, 0, 0, 0);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_MOD_2", 0);
+    wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_SECOND_BASE", 1);
     let status = wait_for_scoped_token_count(&service, &repo_id, &src, "SEQ_DIR_FOURTH_NEW_1", 0);
     assert_exact_dirty_stats(&status, 0, 0, 0);
 }
@@ -2198,22 +2101,9 @@ fn probe_tracks_deleted_files() {
     assert_eq!(status.dirty_files.modified, 0);
     assert_eq!(status.dirty_files.new, 0);
 
-    match search_repo(&service, &repo_id, "BASE") {
-        Response::SearchCompleted {
-            backend,
-            results,
-            status,
-            ..
-        } => {
-            assert!(matches!(
-                backend,
-                SearchBackend::IndexedWorkspaceView | SearchBackend::IndexedClean
-            ));
-            assert_eq!(results.matched_lines, 0);
-            assert_eq!(status.dirty_files.deleted, 1);
-        }
-        other => panic!("unexpected response: {other:?}"),
-    }
+    let (backend, status) = wait_for_search_count(&service, &repo_id, "BASE", 0);
+    assert!(is_indexed_workspace_backend(backend));
+    assert_eq!(status.dirty_files.deleted, 1);
 }
 
 #[test]
@@ -2390,6 +2280,11 @@ fn repeated_incremental_edits_converge_to_expected_overlay_state() {
     };
     build_repo(&service, &repo_id);
 
+    wait_for_workspace_watcher_active(&service, &repo_id);
+    wait_for_status(&service, &repo_id, |s| {
+        !s.workspace_probe_pending && s.active_task_id.is_none()
+    });
+
     let mut latest = String::new();
     let mut prior_tokens = Vec::new();
     for index in 0..8 {
@@ -2399,21 +2294,32 @@ fn repeated_incremental_edits_converge_to_expected_overlay_state() {
         }
         fs::write(&tracked, format!("const VALUE: &str = \"{latest}\";\n"))
             .expect("rewrite should succeed");
+        if index == 0 {
+            // Establish an actual overlay before issuing the burst of rewrites.
+            wait_for_status(&service, &repo_id, |s| {
+                s.overlay
+                    .as_ref()
+                    .is_some_and(|overlay| overlay.active_segments > 0)
+            });
+        }
     }
 
     let _ = wait_for_search_count(&service, &repo_id, &latest, 1);
 
+    // Separate checkpoints may leave multiple live segments below the tiered
+    // merge threshold. Verify durable, idle state and exact search visibility.
+    let max_segments = crate::index_engine::config::MergePolicyConfig::default().max_segments;
     let settled = wait_for_status(&service, &repo_id, |status| {
         status.overlay.as_ref().is_some_and(|overlay| {
             !overlay.merge_requested
                 && !overlay.merge_running
                 && overlay.active_delete_segments == 0
-                && overlay.active_segments == 1
+                && overlay.uncommitted_ops == 0
+                && (1..=max_segments).contains(&overlay.active_segments)
         })
     });
     let overlay = settled.overlay.expect("overlay stats should be present");
-    assert_eq!(overlay.active_segments, 1);
-    assert_eq!(overlay.active_delete_segments, 0);
+    assert!(overlay.merge_attempts > 0);
     assert_eq!(overlay.merge_failed, 0);
 
     let _ = wait_for_search_count(&service, &repo_id, "REPEAT_BASE", 0);

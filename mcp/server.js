@@ -43,6 +43,12 @@ async function main() {
   const inFlight = new Set();
   installSignalHandlers(server);
 
+  // Start the backend while the client is still finishing its own startup and
+  // the MCP handshake. Waiting for `initialize` would leave that ~60 ms of node
+  // boot plus the client's negotiation on the table, and with a fast client the
+  // handshake window is too short to hide the daemon boot at all.
+  server.prewarmBackend();
+
   try {
     for await (const { message, framing } of transport.readMessages()) {
       const requestId = message && typeof message === "object" ? message.id ?? null : null;
@@ -267,6 +273,25 @@ class McpServer {
       task,
       status: repoContext.status,
     };
+  }
+
+  // The client launches this server and then spends its own time on MCP
+  // negotiation before the first tool call. Starting the backend eagerly moves
+  // the daemon boot, repository open and index warm-up into that window instead
+  // of onto the user-visible first query. Failures are dropped on purpose:
+  // `ensureBackend` clears `backendStart` in its finally block, so the first
+  // real tool call retries and reports the error itself.
+  //
+  // The start is deferred by one turn of the event loop: forking the child costs
+  // a few milliseconds, and while a request is already waiting on stdin those
+  // milliseconds must not be added to its answer.
+  prewarmBackend() {
+    if (this.closed || this.backend || this.backendStart) {
+      return;
+    }
+    setImmediate(() => {
+      this.ensureBackend().catch(() => {});
+    });
   }
 
   async ensureBackend() {

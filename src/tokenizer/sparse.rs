@@ -36,7 +36,6 @@ fn collect_document_sparse_token_hashes(
     let weights = build_bigram_weights(bytes, &char_offsets);
     let intervals = build_all_intervals(&weights, options);
     hash_intervals(bytes, &char_offsets, intervals, out);
-    collect_ascii_span_fallback_trigrams(bytes, options, out);
 }
 
 fn collect_query_sparse_token_hashes(text: &str, options: &TokenizerOptions, out: &mut Vec<u64>) {
@@ -78,6 +77,14 @@ fn build_bigram_weights(bytes: &[u8], char_offsets: &[usize]) -> Vec<u32> {
     weights
 }
 
+/// Enumerates every interval whose boundary bigrams dominate the bigrams
+/// strictly inside it, restricted to the configured length window.
+///
+/// The predicate reads only the bigrams that lie inside the interval, so the
+/// enumeration is local: an interval of a literal reappears at the same
+/// position inside any document that contains the literal. Documents therefore
+/// index every interval while queries only need a covering subset, and a
+/// literal can never be missed by the candidate set because of this step.
 fn build_all_intervals(weights: &[u32], options: &TokenizerOptions) -> Vec<Interval> {
     if weights.len() < 2 {
         return Vec::new();
@@ -178,75 +185,6 @@ fn hash_intervals(
     out.extend(hashed_tokens);
 }
 
-fn collect_ascii_span_fallback_trigrams(
-    bytes: &[u8],
-    options: &TokenizerOptions,
-    out: &mut Vec<u64>,
-) {
-    let mut start = 0usize;
-    while start < bytes.len() {
-        while start < bytes.len() && !is_ascii_token_byte(bytes[start]) {
-            start += 1;
-        }
-        if start >= bytes.len() {
-            break;
-        }
-
-        let mut end = start;
-        while end < bytes.len() && is_ascii_token_byte(bytes[end]) {
-            end += 1;
-        }
-
-        let span = &bytes[start..end];
-        let char_len = span.len();
-        if char_len >= options.min_sparse_len && !ascii_span_has_sparse_interval(span, options) {
-            collect_trigram_hashes(span, out);
-        }
-
-        start = end;
-    }
-}
-
-/// The fallback only needs existence, not every interval. For the usual
-/// three-character minimum, most identifiers finish after two bigram hashes.
-fn ascii_span_has_sparse_interval(bytes: &[u8], options: &TokenizerOptions) -> bool {
-    debug_assert!(bytes.is_ascii());
-    let weights_len = bytes.len().saturating_sub(1);
-    let min_span = options.min_sparse_len.saturating_sub(2).max(1);
-    let max_span = options.max_sparse_len.saturating_sub(2).max(1);
-    if min_span >= weights_len || min_span > max_span {
-        return false;
-    }
-    for left in 0..weights_len - min_span {
-        let left_weight = crc32fast::hash(&bytes[left..left + 2]);
-        let end_right = left.saturating_add(max_span).min(weights_len - 1);
-        let mut interior_max = u32::MIN;
-        for right in left + 1..=end_right {
-            let right_weight = crc32fast::hash(&bytes[right..right + 2]);
-            if right >= left + min_span && left_weight > interior_max && right_weight > interior_max
-            {
-                return true;
-            }
-            interior_max = interior_max.max(right_weight);
-        }
-    }
-    false
-}
-
-fn collect_trigram_hashes(bytes: &[u8], out: &mut Vec<u64>) {
-    if bytes.len() < 3 {
-        return;
-    }
-    out.reserve(bytes.len().saturating_sub(2));
-    for window in bytes.windows(3) {
-        out.push(u64::from(crc32fast::hash(window)));
-    }
-}
-
-fn is_ascii_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
 #[cfg(test)]
 fn is_sparse_boundary(weights: &[u32], left_bigram: usize, right_bigram: usize) -> bool {
     if right_bigram <= left_bigram || right_bigram >= weights.len() {
@@ -268,40 +206,10 @@ struct Interval {
 #[cfg(test)]
 mod tests {
     use super::{
-        ascii_span_has_sparse_interval, build_all_intervals, build_bigram_weights,
-        build_char_offsets, build_covering_intervals, is_sparse_boundary, SparseNgramTokenizer,
+        build_all_intervals, build_bigram_weights, build_char_offsets, build_covering_intervals,
+        is_sparse_boundary, SparseNgramTokenizer,
     };
     use crate::tokenizer::{Tokenizer, TokenizerOptions};
-
-    #[test]
-    fn ascii_interval_existence_matches_full_interval_construction() {
-        let mut seed = 0x5eed_u64;
-        for len in 0..96 {
-            for _ in 0..16 {
-                let bytes = (0..len)
-                    .map(|_| {
-                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                        ((seed >> 32) as u8) & 0x7f
-                    })
-                    .collect::<Vec<_>>();
-                let offsets = (0..=len).collect::<Vec<_>>();
-                let weights = build_bigram_weights(&bytes, &offsets);
-                for (min_sparse_len, max_sparse_len) in
-                    [(0, 0), (3, 3), (3, 8), (4, 8), (5, 5), (8, 12), (4, 3)]
-                {
-                    let options = TokenizerOptions {
-                        min_sparse_len,
-                        max_sparse_len,
-                    };
-                    assert_eq!(
-                        ascii_span_has_sparse_interval(&bytes, &options),
-                        !build_all_intervals(&weights, &options).is_empty(),
-                        "bytes={bytes:?}, options={options:?}"
-                    );
-                }
-            }
-        }
-    }
 
     #[test]
     fn sparse_tokenizer_emits_some_tokens_for_ascii() {
@@ -365,23 +273,19 @@ mod tests {
     }
 
     #[test]
-    fn document_tokens_fall_back_to_trigrams_for_ascii_identifier_without_sparse_intervals() {
+    fn ascii_identifier_without_sparse_intervals_emits_no_trigram_fallback() {
+        // "err_sys" has no boundary bigram inside the five-character minimum
+        // window, so it contributes no document token. Sub-three-character
+        // queries cannot produce tokens either, and longer queries either
+        // produce a locally visible interval or degrade to a full scan, so no
+        // trigram fallback is needed to keep the candidate set complete.
         let tokenizer = SparseNgramTokenizer::new(TokenizerOptions {
             min_sparse_len: 5,
             max_sparse_len: 16,
         });
         let mut tokens = Vec::new();
-        tokenizer.collect_document_token_hashes("const err_sys = 1;", &mut tokens);
-        tokens.sort_unstable();
-        tokens.dedup();
-
-        let expected = ["err", "rr_", "r_s", "_sy", "sys"]
-            .into_iter()
-            .map(|token| u64::from(crc32fast::hash(token.as_bytes())))
-            .collect::<Vec<_>>();
-        for token in expected {
-            assert!(tokens.contains(&token));
-        }
+        tokenizer.collect_document_token_hashes("err_sys", &mut tokens);
+        assert!(tokens.is_empty());
     }
 
     #[test]
@@ -499,5 +403,82 @@ mod tests {
         assert!(!doc_tokens.is_empty());
         assert!(query_tokens.is_empty());
         assert_eq!(shared, 0);
+    }
+}
+
+/// The locality invariant behind conservative candidate generation.
+///
+/// A query token is the hash of an interval of the literal, while a document
+/// indexes every interval it contains. Because the boundary predicate only
+/// reads the bigrams inside the interval, an interval of the literal is also an
+/// interval of any document that contains the literal, at the same position.
+/// The document therefore already indexes every token the query can ask for,
+/// and the query-side covering selection only removes redundant tokens.
+///
+/// This is one half of the no-false-negative argument: `planner::fold_properties`
+/// supplies the other half by keeping only candidate literals whose folded form
+/// stays visible in the folded document.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod locality_properties {
+    use std::collections::BTreeSet;
+
+    use proptest::prelude::*;
+
+    use super::SparseNgramTokenizer;
+    use crate::tokenizer::{Tokenizer, TokenizerOptions};
+
+    /// Mixes ASCII identifier bytes, separators and multi-byte characters so
+    /// that char-offset handling is exercised together with the bigram windows.
+    const ALPHABET: &[char] = &[
+        'a', 'b', 'c', 'z', 'A', 'Z', '0', '9', '_', ' ', '.', ':', '/', '(', ')', '?', 'α', 'Σ',
+        '日', '€', 'é',
+    ];
+
+    fn text_strategy() -> impl Strategy<Value = String> {
+        proptest::collection::vec(proptest::sample::select(ALPHABET), 0..40)
+            .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    fn token_set(text: &str, options: &TokenizerOptions, query: bool) -> BTreeSet<u64> {
+        let tokenizer = SparseNgramTokenizer::new(options.clone());
+        let mut tokens = Vec::new();
+        if query {
+            tokenizer.collect_query_token_hashes(text, &mut tokens);
+        } else {
+            tokenizer.collect_document_token_hashes(text, &mut tokens);
+        }
+        tokens.into_iter().collect()
+    }
+
+    proptest! {
+        #[test]
+        fn every_query_token_of_a_substring_is_indexed_by_the_document(
+            doc in text_strategy(),
+            start in 0usize..40,
+            len in 0usize..24,
+            min_sparse_len in 3usize..7,
+            window in 1usize..9,
+        ) {
+            let literal = doc.chars().skip(start).take(len).collect::<String>();
+            let options = TokenizerOptions {
+                min_sparse_len,
+                max_sparse_len: min_sparse_len + window,
+            };
+
+            let document_tokens = token_set(&doc, &options, false);
+            let query_tokens = token_set(&literal, &options, true);
+            for token in &query_tokens {
+                prop_assert!(
+                    document_tokens.contains(token),
+                    "literal {:?} of {:?} produced token {} that the document does not index (min={}, max={})",
+                    literal,
+                    doc,
+                    token,
+                    options.min_sparse_len,
+                    options.max_sparse_len
+                );
+            }
+        }
     }
 }

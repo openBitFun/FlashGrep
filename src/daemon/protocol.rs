@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::config::{GitMode, QueryFreshness};
+
 fn default_jsonrpc_version() -> String {
     "2.0".to_string()
 }
@@ -162,7 +164,7 @@ pub struct GlobParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuerySpec {
     #[serde(default)]
-    pub freshness: crate::config::QueryFreshness,
+    pub freshness: QueryFreshness,
     pub pattern: String,
     #[serde(default)]
     pub patterns: Vec<String>,
@@ -209,7 +211,7 @@ pub struct PathScope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConfig {
     #[serde(default)]
-    pub git_mode: crate::config::GitMode,
+    pub git_mode: GitMode,
     #[serde(default)]
     pub tokenizer: TokenizerModeConfig,
     #[serde(default)]
@@ -227,7 +229,7 @@ pub struct RepoConfig {
 impl Default for RepoConfig {
     fn default() -> Self {
         Self {
-            git_mode: crate::config::GitMode::Auto,
+            git_mode: GitMode::Auto,
             tokenizer: TokenizerModeConfig::default(),
             corpus_mode: CorpusModeConfig::default(),
             include_hidden: false,
@@ -240,6 +242,9 @@ impl Default for RepoConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefreshPolicyConfig {
+    /// Skip periodic full audits while the native watcher is active.
+    #[serde(default)]
+    pub disable_periodic_reconcile: bool,
     #[serde(default = "default_base_delta_max_segments")]
     pub base_delta_max_segments: usize,
     #[serde(default = "default_base_delta_max_delete_segments")]
@@ -258,6 +263,7 @@ pub struct RefreshPolicyConfig {
 impl Default for RefreshPolicyConfig {
     fn default() -> Self {
         Self {
+            disable_periodic_reconcile: false,
             base_delta_max_segments: default_base_delta_max_segments(),
             base_delta_max_delete_segments: default_base_delta_max_delete_segments(),
             base_delta_max_bytes_ratio: default_base_delta_max_bytes_ratio(),
@@ -547,6 +553,12 @@ pub struct RepoStatus {
     pub last_maintenance_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay: Option<WorkspaceOverlayStatus>,
+    /// How old the view behind this status is, in the terms the in-process facade
+    /// reports as `WorkspaceViewFreshness`.
+    ///
+    /// Defaulted so a daemon whose protocol predates the field still decodes a status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<RepoViewAge>,
 }
 
 /// Session-local work revisions, not file counts or a guarantee against missed notifications.
@@ -567,6 +579,27 @@ pub enum RepoPhase {
     ReadyDirty,
     RebuildingBaseSnapshot,
     Degraded,
+}
+
+/// How old the view a response was served from is.
+///
+/// The in-process facade reports the same three facts as `WorkspaceViewFreshness`: the
+/// cadence the owner re-probes its input at, the age of the answer's view, and whether a
+/// refresh is already running behind it. `RepoPhase::ReadyClean`/`ReadyDirty` say what the
+/// view reflects; this says how far behind it is.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct RepoViewAge {
+    /// Cadence the repo probes the worktree at: `300 s` while a worktree watcher is
+    /// active, because events drive the probe, and the `100 ms` poll fallback otherwise.
+    pub probe_interval_ms: u64,
+    /// Age of the last reconcile this daemon finished.
+    ///
+    /// Absent when the view was restored from disk and no reconcile has landed yet: the
+    /// data is there, its age is not, and `refreshing` says a probe is on its way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_age_ms: Option<u64>,
+    /// A worktree probe is queued or running behind this status.
+    pub refreshing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

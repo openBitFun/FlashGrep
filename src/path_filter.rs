@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
+};
 
 use ignore::{
     overrides::{Override, OverrideBuilder},
@@ -23,11 +26,12 @@ pub struct PathFilterArgs {
 pub struct PathFilter {
     roots: Vec<PathRoot>,
     overrides: Override,
-    types: Types,
+    types: Arc<Types>,
 }
 
 impl PathFilter {
     pub fn new(args: PathFilterArgs, current_dir: &Path) -> Result<Self> {
+        let types = file_types(&args)?;
         let roots = args
             .roots
             .into_iter()
@@ -53,25 +57,10 @@ impl PathFilter {
             }
         }
 
-        let mut type_builder = TypesBuilder::new();
-        type_builder.add_defaults();
-        for name in &args.type_clear {
-            type_builder.clear(name);
-        }
-        for definition in &args.type_add {
-            type_builder.add_def(definition)?;
-        }
-        for name in &args.types {
-            type_builder.select(name);
-        }
-        for name in &args.type_not {
-            type_builder.negate(name);
-        }
-
         Ok(Self {
             roots,
             overrides: override_builder.build()?,
-            types: type_builder.build()?,
+            types,
         })
     }
 
@@ -92,6 +81,40 @@ impl PathFilter {
     pub fn type_definitions(&self) -> &[FileTypeDef] {
         self.types.definitions()
     }
+}
+
+fn file_types(args: &PathFilterArgs) -> Result<Arc<Types>> {
+    if args.type_clear.is_empty()
+        && args.type_add.is_empty()
+        && args.types.is_empty()
+        && args.type_not.is_empty()
+    {
+        // Root- and glob-only queries all expose the same built-in definitions.
+        static DEFAULT: LazyLock<Arc<Types>> = LazyLock::new(|| {
+            Arc::new(
+                TypesBuilder::new()
+                    .add_defaults()
+                    .build()
+                    .expect("built-in type definitions without selections are valid"),
+            )
+        });
+        return Ok(Arc::clone(&DEFAULT));
+    }
+    let mut builder = TypesBuilder::new();
+    builder.add_defaults();
+    for name in &args.type_clear {
+        builder.clear(name);
+    }
+    for definition in &args.type_add {
+        builder.add_def(definition)?;
+    }
+    for name in &args.types {
+        builder.select(name);
+    }
+    for name in &args.type_not {
+        builder.negate(name);
+    }
+    Ok(Arc::new(builder.build()?))
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +205,32 @@ mod tests {
             std::path::Path::new("generated.rs"),
             &current_dir,
         )));
+    }
+
+    #[test]
+    fn custom_types_are_isolated_from_shared_builtin_definitions() {
+        let temp = tempdir().unwrap();
+        let custom = PathFilter::new(
+            PathFilterArgs {
+                type_add: vec!["localonly:*.xyz".into()],
+                types: vec!["localonly".into()],
+                ..Default::default()
+            },
+            temp.path(),
+        )
+        .unwrap();
+        let default = PathFilter::new(Default::default(), temp.path()).unwrap();
+        assert!(custom.matches_file(&temp.path().join("example.xyz")));
+        assert!(!custom.matches_file(&temp.path().join("example.rs")));
+        assert!(default.matches_file(&temp.path().join("example.rs")));
+        assert!(default
+            .type_definitions()
+            .iter()
+            .any(|d| d.name() == "rust"));
+        assert!(!default
+            .type_definitions()
+            .iter()
+            .any(|d| d.name() == "localonly"));
     }
 
     #[test]

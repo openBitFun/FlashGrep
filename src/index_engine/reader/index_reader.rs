@@ -168,6 +168,7 @@ impl IndexReaderFactory {
 
     pub fn open_snapshot(&self) -> Result<IndexSnapshotReader> {
         let (snapshot, lease) = self.snapshots.lease_refreshed();
+        self.attach_manifest(&snapshot.manifest)?;
         Ok(IndexSnapshotReader::new(
             ManifestSnapshot::new(snapshot.manifest.clone()),
             Arc::clone(&self.segment_store),
@@ -180,6 +181,7 @@ impl IndexReaderFactory {
 
     pub fn open_committed(&self) -> Result<IndexSnapshotReader> {
         let (snapshot, lease) = self.snapshots.lease_committed();
+        self.attach_manifest(&snapshot.manifest)?;
         Ok(IndexSnapshotReader::new(
             ManifestSnapshot::new(snapshot.manifest.clone()),
             Arc::clone(&self.segment_store),
@@ -193,7 +195,7 @@ impl IndexReaderFactory {
     pub fn open_persisted_current(&self) -> Result<IndexSnapshotReader> {
         let _open = self.snapshots.protect_manifest_open();
         let manifest = self.manifest_store.load_current()?;
-        Ok(self.open_with_manifest(manifest))
+        self.open_with_manifest(manifest)
     }
 
     pub fn open_at_manifest(
@@ -208,12 +210,20 @@ impl IndexReaderFactory {
                 manifest_id.0, manifest.manifest_id.0
             )));
         }
-        Ok(self.open_with_manifest(manifest))
+        self.open_with_manifest(manifest)
     }
 
-    fn open_with_manifest(&self, manifest: Manifest) -> IndexSnapshotReader {
+    /// Resolve everything the manifest says its segments need besides their own
+    /// directory. A sharded base snapshot keeps its key table in one vocabulary
+    /// file, so this has to happen before any of its segments is opened.
+    fn attach_manifest(&self, manifest: &Manifest) -> Result<()> {
+        self.segment_store.attach_manifest(manifest)
+    }
+
+    fn open_with_manifest(&self, manifest: Manifest) -> Result<IndexSnapshotReader> {
+        self.attach_manifest(&manifest)?;
         let lease = self.snapshots.acquire_lease(&manifest);
-        IndexSnapshotReader::new(
+        Ok(IndexSnapshotReader::new(
             ManifestSnapshot::new(manifest.clone()),
             Arc::clone(&self.segment_store),
             Arc::clone(&self.delete_store),
@@ -223,7 +233,7 @@ impl IndexReaderFactory {
                 ..SnapshotData::default()
             },
             self.tokenizer.clone(),
-        )
+        ))
     }
 }
 

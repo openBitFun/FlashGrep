@@ -86,6 +86,7 @@ pub(super) fn build_snapshot(
             active_segments: visible_segment_refs(state),
             active_delete_segments: visible_delete_segment_refs(state),
             source: state.manifest_source.clone(),
+            vocabulary: None,
         },
         docs,
         deleted_keys,

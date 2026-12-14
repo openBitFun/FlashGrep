@@ -135,6 +135,10 @@ impl RepoRuntime {
             }
         }
 
+        // Read the HEAD cache alongside the active base. Every query includes
+        // status, so reading its JSON from status_snapshot would do I/O per query.
+        let cached_head_count =
+            WorkspaceBaseSnapshotIndex::cached_manifest_ids(&self.build_config).len();
         let mut state = match self.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -146,6 +150,7 @@ impl RepoRuntime {
         state.overlay_base_manifest_id = None;
         state.base_manifest_id = base_manifest_id;
         state.base_delta_depth = base_delta_depth;
+        state.cached_head_count = cached_head_count;
         state.base_delta_bytes = base_delta_bytes;
         state.base_delete_segment_count = base_delete_segment_count;
         state.base_foundation_bytes = base_foundation_bytes;
@@ -283,10 +288,7 @@ impl RepoRuntime {
 
     pub(super) fn is_storage_path(&self, path: &std::path::Path) -> bool {
         self.normalize_repo_workspace_path(path.to_path_buf())
-            .is_some_and(|candidate| {
-                candidate.starts_with(self.normalized_storage_root())
-                    || candidate.starts_with(self.normalized_workspace_engine_root())
-            })
+            .is_some_and(|candidate| candidate.starts_with(self.normalized_storage_root()))
     }
 
     pub(super) fn normalized_storage_root(&self) -> PathBuf {
@@ -303,29 +305,5 @@ impl RepoRuntime {
             Ok(canonical_parent) => canonical_parent.join(file_name),
             Err(_) => self.build_config.storage_root.clone(),
         }
-    }
-
-    pub(super) fn normalized_workspace_engine_root(&self) -> PathBuf {
-        normalize_repo_sidecar_path(workspace_engine_root(&self.build_config))
-    }
-}
-
-pub(super) fn workspace_engine_root(build_config: &crate::config::BuildConfig) -> PathBuf {
-    build_config.storage_root.clone()
-}
-
-fn normalize_repo_sidecar_path(path: PathBuf) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(&path) {
-        return canonical;
-    }
-    let Some(parent) = path.parent() else {
-        return path;
-    };
-    let Some(file_name) = path.file_name() else {
-        return path;
-    };
-    match std::fs::canonicalize(parent) {
-        Ok(canonical_parent) => canonical_parent.join(file_name),
-        Err(_) => path,
     }
 }

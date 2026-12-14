@@ -503,6 +503,35 @@ mod publication_tests {
     }
 
     #[test]
+    fn no_change_refresh_preserves_published_overlay_artifacts() {
+        let repo = crate::test_support::TestRepo::new();
+        repo.write("tracked.rs", "BASE\n");
+        repo.init_git();
+        repo.commit_all("base");
+        let runtime = RepoRuntime::new(
+            "repo".into(),
+            repo.build_config(),
+            Default::default(),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        runtime.build_base_snapshot().unwrap();
+        repo.write("tracked.rs", "PUBLISHED\n");
+        let status = runtime.refresh(true).unwrap();
+        assert_eq!(status.dirty_files.modified, 1);
+        runtime.checkpoint_workspace_overlay_for_shutdown().unwrap();
+        let before = runtime.status_snapshot().overlay.unwrap();
+        let catalog = status.storage_root.join("dirty-catalog.json");
+        let before_catalog = fs::read(&catalog).unwrap();
+
+        let after = runtime.refresh(true).unwrap().overlay.unwrap();
+        assert_eq!(after.committed_seq_no, before.committed_seq_no);
+        assert_eq!(after.last_seq_no, before.last_seq_no);
+        assert_eq!(after.active_segments, before.active_segments);
+        assert_eq!(fs::read(catalog).unwrap(), before_catalog);
+    }
+
+    #[test]
     fn visible_publication_survives_catalog_failure_and_checkpoint_retries() {
         let temp = tempfile::tempdir().unwrap();
         let runtime = runtime(&temp);
@@ -523,6 +552,61 @@ mod publication_tests {
         assert!(!runtime
             .dirty_catalog_persist_pending
             .load(Ordering::Acquire));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_file_retains_its_published_version_while_other_events_publish() {
+        use super::super::watch::WorkspaceProbeScope;
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = runtime(&temp);
+        let root = &runtime.build_config.repo_path;
+        let locked = root.join("locked.rs");
+        fs::write(&locked, "BASE").unwrap();
+        runtime.build_base_snapshot().unwrap();
+        fs::write(&locked, "FIRST").unwrap();
+        runtime.enqueue_workspace_events(vec![locked.clone()], WorkspaceProbeScope::Paths);
+        runtime.probe_workspace_overlay_from_events().unwrap();
+        let published = runtime.workspace_progress_snapshot().published_revision;
+        fs::write(&locked, "NEXT").unwrap();
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
+        let added = root.join("added.rs");
+        fs::write(&added, "ADDED").unwrap();
+        fs::write(root.join("unobserved.rs"), "NO EVENT").unwrap();
+        runtime.enqueue_workspace_events(
+            vec![locked.clone(), added.clone()],
+            WorkspaceProbeScope::Paths,
+        );
+        let observed = runtime.workspace_progress_snapshot().observed_revision;
+        for _ in 0..3 {
+            runtime.probe_workspace_overlay_from_events().unwrap();
+            let dirty = runtime.published_overlay_paths().unwrap();
+            assert!(dirty.modified.contains(locked.to_str().unwrap()));
+            assert_eq!(dirty.new.len(), 1);
+            assert!(dirty.new.contains(added.to_str().unwrap()));
+            let progress = runtime.workspace_progress_snapshot();
+            assert_eq!(progress.observed_revision, observed);
+            assert_eq!(progress.published_revision, published);
+            let events = runtime.workspace_event_buffer.lock().unwrap();
+            assert_eq!(events.scope, WorkspaceProbeScope::RetryPaths);
+            assert_eq!(
+                events.candidate_paths,
+                std::collections::HashSet::from([locked.clone()])
+            );
+        }
+        drop(handle);
+        runtime.probe_workspace_overlay_from_events().unwrap();
+        assert!(!runtime.has_pending_workspace_events());
+        assert_eq!(
+            runtime.workspace_progress_snapshot().published_revision,
+            observed
+        );
+        assert_eq!(runtime.published_overlay_paths().unwrap().new.len(), 1);
     }
 
     #[test]

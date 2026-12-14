@@ -5,6 +5,7 @@ fn workspace_probe_freshness_reports_missing_base_snapshot() {
     let repo = TestRepo::new();
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
 
@@ -26,6 +27,7 @@ fn workspace_probe_freshness_reports_stale_after_new_file() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
 
@@ -45,6 +47,7 @@ fn workspace_probe_freshness_if_due_reuses_cache_until_ttl_expires() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
 
@@ -75,6 +78,7 @@ fn ensure_base_snapshot_invalidates_cached_searcher_after_rebuild() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
 
@@ -112,6 +116,7 @@ fn reconcile_dirty_diff_keeps_only_paths_that_are_still_dirty() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
 

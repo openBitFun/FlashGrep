@@ -120,6 +120,14 @@ pub(super) fn init_git_repo(repo_path: &std::path::Path) {
         .args(["init", "-q"])
         .status()
         .expect("git init should succeed");
+    // These fixtures compare bytes in the working tree with committed blobs.
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(repo_path)
+        .args(["config", "core.autocrlf", "false"])
+        .status()
+        .expect("git config should succeed")
+        .success());
     Command::new("git")
         .arg("-C")
         .arg(repo_path)
@@ -397,7 +405,10 @@ where
         }
         thread::sleep(Duration::from_millis(50));
     }
-    panic!("timed out waiting for repo status");
+    panic!(
+        "timed out waiting for repo status: {:?}",
+        get_status(service, repo_id)
+    );
 }
 
 pub(super) fn wait_for_dirty_stats(
@@ -490,6 +501,21 @@ pub(super) fn wait_for_search_with_params_count(
     crate::daemon::protocol::SearchResults,
     RepoStatusPayload,
 ) {
+    wait_for_search_with_status(service, repo_id, query, roots, expected, |_| true)
+}
+
+pub(super) fn wait_for_search_with_status(
+    service: &DaemonService,
+    repo_id: &str,
+    query: QuerySpec,
+    roots: Vec<PathBuf>,
+    expected: usize,
+    status_matches: impl Fn(&RepoStatusPayload) -> bool,
+) -> (
+    SearchBackend,
+    crate::daemon::protocol::SearchResults,
+    RepoStatusPayload,
+) {
     for _ in 0..SEARCH_WAIT_ATTEMPTS {
         match service.handle_request_only(Request::Search {
             params: crate::daemon::protocol::SearchParams {
@@ -506,7 +532,9 @@ pub(super) fn wait_for_search_with_params_count(
                 results,
                 status,
                 ..
-            }) if results.matched_lines == expected => return (backend, results, status),
+            }) if results.matched_lines == expected && status_matches(&status) => {
+                return (backend, results, status)
+            }
             Ok(Response::SearchCompleted { .. }) | Err(crate::error::AppError::InvalidIndex(_)) => {
             }
             Err(crate::error::AppError::Io(error))
@@ -516,7 +544,10 @@ pub(super) fn wait_for_search_with_params_count(
         }
         thread::sleep(Duration::from_millis(50));
     }
-    panic!("timed out waiting for scoped search count");
+    panic!(
+        "timed out waiting for {expected} matches of {:?} and the expected workspace status",
+        query.pattern
+    );
 }
 
 pub(super) fn wait_for_glob_paths(

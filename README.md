@@ -112,6 +112,8 @@ The daemon and MCP APIs expose three freshness policies:
 | `reconciled` | Reconcile the known workspace changes before querying; fail if publication fails. |
 | `filesystem` | Scan the current files directly without updating the index. |
 
+For callback-driven updates without the five-minute background audit, set `refresh.disable_periodic_reconcile = true` on `OpenRepoParams` or `EnsureRepoParams`, or pass `--disable-periodic-reconcile` to `daemon open`. A reported watcher overflow, startup with an existing index, changed ignore rules, and explicit reconciliation still trigger recovery. If a native watcher is unavailable, polling continues. With the periodic audit disabled, a silently missed notification can leave a published result stale until the next reconciliation.
+
 Use `reconciled` when a caller needs known changes published before the query, and `filesystem` when it needs a direct current-filesystem read. Neither direct scanning nor reconciliation is an atomic snapshot across concurrent edits.
 
 ## Use from Rust
@@ -181,7 +183,7 @@ The full host-specific setup, release bundle layout, tool schemas, and option re
 
 The release MCP bundle is the recommended installation path for agents that support MCP. It contains the Node.js MCP bridge, the six platform binaries, and the reusable `flashgrep-search` skill in one archive.
 
-Download the [latest release](https://github.com/openBitFun/FlashGrep/releases/latest) or pin the current [v0.2.20 release](https://github.com/openBitFun/FlashGrep/releases/tag/v0.2.20). The direct bundle link is [`flashgrep-mcp.zip`](https://github.com/openBitFun/FlashGrep/releases/latest/download/flashgrep-mcp.zip). Extract it to a stable directory and use that directory as `<FLASHGREP_MCP_DIR>` below. Node.js 18 or newer is required.
+Download the [latest release](https://github.com/openBitFun/FlashGrep/releases/latest) or pin the current [v0.2.22 release](https://github.com/openBitFun/FlashGrep/releases/tag/v0.2.22). The direct bundle link is [`flashgrep-mcp.zip`](https://github.com/openBitFun/FlashGrep/releases/latest/download/flashgrep-mcp.zip). Extract it to a stable directory and use that directory as `<FLASHGREP_MCP_DIR>` below. Node.js 18 or newer is required.
 
 ### Configure the MCP server
 
@@ -294,7 +296,9 @@ The main components are:
 - `src/files.rs`, `src/git_snapshot.rs`, and `src/worktree_diff.rs` — repository discovery, ignore rules, Git snapshots, and worktree changes.
 - `mcp/` — the Node MCP server and the reusable FlashGrep agent skill.
 
-The on-disk index normally lives under `.flashgrep-index-engine/` and is separate from the source tree. A base snapshot is immutable after publication; workspace overlays contain published changes. A query therefore reads a consistent `base + overlay` view while background tasks build, merge, reclaim, or recover newer layers.
+The on-disk index normally lives under `.flashgrep-index-engine/`. When a Git workspace opens, FlashGrep creates a `.gitignore` containing `*` inside the index directory if it is within the worktree. Existing ignore files and the repository root are left untouched.
+
+A base snapshot is immutable after publication; workspace overlays contain published changes. A query therefore reads a consistent `base + overlay` view while background tasks build, merge, reclaim, or recover newer layers.
 
 Use the daemon protocol for cross-process integrations and `flashgrep::Repository` for in-process Rust search. See the [daemon protocol](docs/daemon_protocol.md) and [Rust example](#use-from-rust).
 
@@ -331,7 +335,11 @@ cargo clippy --all-targets --all-features
 cargo test --all-targets --all-features
 ```
 
-The project uses GitHub Actions to build release binaries for Linux, macOS, and Windows and to assemble the MCP distribution bundle. Push a version tag such as `v0.2.20` to publish GitHub release assets through the [build-packages workflow](https://github.com/openBitFun/FlashGrep/actions/workflows/build-packages.yml).
+The CI workflow runs a short concurrent search test on each platform. For a sustained run, choose **Run workflow** and set `soak_minutes` to 30, 120, or 240. Each runner builds a downstream project from the packaged crate, indexes 200,000 generated Rust files, then runs four search threads while a writer edits, creates, deletes, and renames files. The job summary includes verified reads, completed edit batches, and the 95th percentile and maximum time from starting a batch to observing its exact results. The duration starts after indexing.
+
+To run the same 30-minute test locally, run `cargo fetch --locked` followed by `python scripts/test-crate-consumer.py --soak`.
+
+The project uses GitHub Actions to build release binaries for Linux, macOS, and Windows and to assemble the MCP distribution bundle. Push a version tag such as `v0.2.22` to publish GitHub release assets through the [build-packages workflow](https://github.com/openBitFun/FlashGrep/actions/workflows/build-packages.yml).
 
 When changing execution paths, keep one clear primary path. Compatibility branches should exist only when they represent a real external constraint; the index engine and daemon are deliberately organized around a single published workspace view.
 
@@ -386,7 +394,7 @@ flashgrep --version
 
 ## 给其他 AI Agent 安装 FlashGrep
 
-推荐直接使用 [最新 Release](https://github.com/openBitFun/FlashGrep/releases/latest) 中的 [`flashgrep-mcp.zip`](https://github.com/openBitFun/FlashGrep/releases/latest/download/flashgrep-mcp.zip)。当前固定版本是 [v0.2.20](https://github.com/openBitFun/FlashGrep/releases/tag/v0.2.20)。压缩包已经包含 MCP server、六个平台的后端二进制和 `skills/flashgrep-search`。
+推荐直接使用 [最新 Release](https://github.com/openBitFun/FlashGrep/releases/latest) 中的 [`flashgrep-mcp.zip`](https://github.com/openBitFun/FlashGrep/releases/latest/download/flashgrep-mcp.zip)。当前固定版本是 [v0.2.22](https://github.com/openBitFun/FlashGrep/releases/tag/v0.2.22)。压缩包已经包含 MCP server、六个平台的后端二进制和 `skills/flashgrep-search`。
 
 解压后把目录记为 `<FLASHGREP_MCP_DIR>`，确认 Node.js 版本不低于 18，然后在 Agent 的 MCP 配置中加入：
 

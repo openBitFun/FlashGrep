@@ -21,8 +21,13 @@ pub(super) struct MaintenanceWorkerState {
 const MAINTENANCE_REASON_OVERLAY_MERGE: u32 = 1 << 0;
 const MAINTENANCE_REASON_WORKSPACE_POLL: u32 = 1 << 1;
 pub(super) const GIT_WORKSPACE_EVENT_RETRY_DELAY: Duration = Duration::from_millis(50);
-const GIT_WORKSPACE_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
-const GIT_WORKSPACE_POLL_FALLBACK_INTERVAL: Duration = Duration::from_millis(100);
+pub(super) const LOCKED_PATH_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// The daemon's probe interval with a worktree watcher active: events wake the probe, so
+/// the timer is only a backstop for the events the watcher cannot see.
+const WORKSPACE_PROBE_INTERVAL_WITH_WATCHER: Duration = Duration::from_secs(300);
+/// The daemon's probe interval without a watcher: polling is the only signal, so the probe
+/// runs on the same order as an interactive edit.
+const WORKSPACE_PROBE_INTERVAL_POLL_FALLBACK: Duration = Duration::from_millis(100);
 /// Retry cadence for probing a repo stranded in a transient or degraded phase.
 /// Deliberately slower than the regular poll so a repo that cannot recover
 /// retries steadily instead of spinning.
@@ -127,6 +132,17 @@ impl RepoRuntime {
             return;
         }
 
+        // Select the work and consume its events under the same discovery
+        // lock as a build or explicit refresh. A decision taken before waiting
+        // for that publisher may already have been satisfied by the time it runs.
+        let _discovery = match self.workspace_discovery_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.schedule_workspace_probe(GIT_WORKSPACE_EVENT_RETRY_DELAY);
+                return;
+            }
+        };
         let state = match self.state.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -171,13 +187,24 @@ impl RepoRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .full_reconcile_due_at;
         // Continuous events must not postpone periodic recovery indefinitely.
-        let full_overdue = full_due.is_some_and(|due| due <= Instant::now());
-        let event_driven_probe = !stranded && !full_overdue && self.has_pending_workspace_events();
+        let callbacks_only = self.disable_periodic_reconcile && self.workspace_watcher_active();
+        let full_overdue = !callbacks_only && full_due.is_some_and(|due| due <= Instant::now());
+        let events = self
+            .workspace_event_buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let retrying = events.scope == super::watch::WorkspaceProbeScope::RetryPaths;
+        let event_driven_probe = !stranded && events.observed && (!full_overdue || retrying);
+        drop(events);
         if !event_driven_probe
             && !stranded
             && state.probe_healthy
             && !self.workspace_probe_pending.load(Ordering::Acquire)
         {
+            if callbacks_only {
+                self.schedule_workspace_probe(probe_interval);
+                return;
+            }
             if let Some(remaining) =
                 full_due.and_then(|due| due.checked_duration_since(Instant::now()))
             {
@@ -186,9 +213,12 @@ impl RepoRuntime {
             }
         }
         let probe_result = if event_driven_probe {
-            self.probe_workspace_overlay_from_events()
+            self.probe_workspace_events_locked()
         } else {
-            self.probe_workspace_overlay()
+            if std::env::var_os("FLASHGREP_LOG_FULL_SCANS").is_some() {
+                eprintln!("flashgrep[workspace-scan-trigger] maintenance stranded={stranded} overdue={full_overdue} healthy={} pending={} watcher={}", state.probe_healthy, self.workspace_probe_pending(), self.workspace_watcher_active());
+            }
+            self.probe_workspace_overlay_locked()
         };
 
         if let Err(error) = probe_result {
@@ -196,21 +226,22 @@ impl RepoRuntime {
             self.set_last_error(Some(format!("background workspace poll failed: {error}")));
         } else {
             self.set_probe_healthy(true);
-            if !event_driven_probe {
-                self.maintenance_worker
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .full_reconcile_due_at = Some(Instant::now() + probe_interval);
-            }
         }
         self.schedule_workspace_probe(if stranded {
             STRANDED_RECOVERY_PROBE_INTERVAL
-        } else if self.has_pending_workspace_events() {
-            GIT_WORKSPACE_EVENT_RETRY_DELAY
         } else {
+            // Event admission already scheduled its own wakeup (including
+            // backoff for a shared file). Preserve it alongside the next audit.
             probe_interval
         });
+    }
+
+    pub(super) fn record_full_reconcile_deadline(&self) {
+        self.maintenance_worker
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .full_reconcile_due_at = Some(Instant::now() + self.workspace_probe_interval());
     }
 
     pub(super) fn schedule_maintenance(&self, reasons: u32) {
@@ -245,11 +276,19 @@ impl RepoRuntime {
         condvar.notify_all();
     }
 
+    /// The daemon's `probe_interval`: how long the view a search answers from may stand
+    /// before the worktree is walked again.
+    ///
+    /// This is the same axis the in-process facade exposes as
+    /// `WorkspaceIndexOptions::probe_interval`, resolved from what the daemon has instead
+    /// of from an option: a watcher turns the walk into an event response with a slow
+    /// backstop, no watcher leaves polling as the only signal. `RepoStatus::view` reports
+    /// the resolved value so a client can bound its own staleness.
     pub(super) fn workspace_probe_interval(&self) -> Duration {
         if self.workspace_watcher_active() {
-            GIT_WORKSPACE_RECONCILE_INTERVAL
+            WORKSPACE_PROBE_INTERVAL_WITH_WATCHER
         } else {
-            GIT_WORKSPACE_POLL_FALLBACK_INTERVAL
+            WORKSPACE_PROBE_INTERVAL_POLL_FALLBACK
         }
     }
 
@@ -338,6 +377,70 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn callback_only_skips_periodic_audits_and_recovers_from_overflow() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("base.rs"), "BASE").unwrap();
+        let runtime = RepoRuntime::new(
+            "repo".into(),
+            crate::config::BuildConfig {
+                repo_path: root.clone(),
+                storage_root: temp.path().join("index"),
+                git_mode: crate::config::GitMode::Filesystem,
+                ..Default::default()
+            },
+            super::super::RepoRefreshPolicy {
+                disable_periodic_reconcile: true,
+                ..Default::default()
+            },
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+        runtime
+            .workspace_watcher_active
+            .store(true, Ordering::Relaxed);
+        runtime.build_base_snapshot().unwrap();
+        // A worker woken by a named event while a builder still owns
+        // discovery must leave that notification for the builder to cover.
+        {
+            let _building = runtime.workspace_discovery_lock.lock().unwrap();
+            runtime.enqueue_workspace_events(
+                vec![root.join("base.rs")],
+                super::super::watch::WorkspaceProbeScope::Paths,
+            );
+            runtime.run_workspace_probe_maintenance();
+            assert!(runtime.has_pending_workspace_events());
+            runtime.reconcile_after_base_build().unwrap();
+        }
+        assert!(!runtime.has_pending_workspace_events());
+        fs::write(root.join("unobserved.rs"), "NEW").unwrap();
+        runtime
+            .maintenance_worker
+            .0
+            .lock()
+            .unwrap()
+            .full_reconcile_due_at = Some(Instant::now());
+        runtime.run_workspace_probe_maintenance();
+        assert!(runtime.dirty_catalog_visible_paths().is_empty());
+        runtime.enqueue_full_workspace_probe();
+        runtime.run_workspace_probe_maintenance();
+        assert_eq!(runtime.dirty_catalog_visible_paths().new.len(), 1);
+        runtime
+            .workspace_watcher_active
+            .store(false, Ordering::Relaxed);
+        fs::write(root.join("missed.rs"), "NEXT").unwrap();
+        runtime
+            .maintenance_worker
+            .0
+            .lock()
+            .unwrap()
+            .full_reconcile_due_at = Some(Instant::now());
+        runtime.run_workspace_probe_maintenance();
+        assert_eq!(runtime.dirty_catalog_visible_paths().new.len(), 2);
+    }
+
+    #[test]
     fn drained_event_wakeup_does_not_scan_but_expired_reconciliation_does() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("repo");
@@ -356,12 +459,18 @@ mod tests {
             Arc::new(|_| {}),
         )
         .unwrap();
-        runtime.build_base_snapshot().unwrap();
         // Drive the real worker synchronously; notifications are admitted explicitly.
         runtime
             .workspace_watcher_active
             .store(true, Ordering::Relaxed);
+        runtime.build_base_snapshot().unwrap();
+        // Building synchronously already reconciled the whole workspace.
+        let built_revision = runtime.workspace_progress_snapshot().reconciled_revision;
         runtime.run_workspace_probe_maintenance();
+        assert_eq!(
+            runtime.workspace_progress_snapshot().reconciled_revision,
+            built_revision
+        );
         let periodic_due = runtime
             .maintenance_worker
             .0

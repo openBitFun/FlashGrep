@@ -221,6 +221,7 @@ impl IndexAdmin {
             refreshed_seq_no: manifest.committed_seq_no,
             writer_epoch: manifest.writer_epoch,
             schema_fingerprint: manifest.schema_fingerprint.clone(),
+            vocabulary: manifest.vocabulary.clone(),
             active_segments: merge_active_segments(
                 &manifest.active_segments,
                 &source_segment_ids,

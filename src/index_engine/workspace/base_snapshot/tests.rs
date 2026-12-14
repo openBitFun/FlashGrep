@@ -3,6 +3,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
+use proptest::prelude::*;
 use tempfile::TempDir;
 
 use super::{
@@ -16,9 +17,14 @@ use crate::config::{BuildConfig, CorpusMode, TokenizerMode};
 use crate::files::{scan_paths, ScanOptions};
 use crate::index_engine::manifest::{FileManifestStore, ManifestSource, ManifestStore};
 use crate::index_engine::segment::{
-    read_postings_file, read_term_dict_file, FileSegmentDocTable, PostingsStreamWriter,
-    SegmentDocSourceKind, TermDictStreamWriter,
+    read_postings_file, read_term_dict_file, vocabulary_directory_blocks, FileSegmentDocTable,
+    PostingsStreamWriter, SegmentDocSourceKind, TermDictStreamWriter,
 };
+#[cfg(unix)]
+use crate::index_engine::segment::{TERM_DICT_HEADER_LEN, TERM_FLAG_EXTERNAL};
+
+/// A dictionary entry is a fixed 8-byte term plus its 4-byte postings offset.
+const TERM_DICT_ENTRY_LEN: usize = 12;
 use crate::index_engine::workspace::base_snapshot::reuse::reusable_base_snapshot_shards;
 use crate::index_engine::RepoId;
 use crate::progress::{IndexProgress, IndexProgressPhase};
@@ -297,11 +303,14 @@ fn sharded_base_snapshot_reuses_unchanged_segment_files_via_hard_links() {
     let storage = temp.path().join("index");
     std::fs::create_dir_all(&repo).expect("repo dir should succeed");
 
+    // Two shards, so that one shard can be changed while the other is reused.
+    let shard_count = 2;
+    super::set_shard_count_override(shard_count);
     let mut shard_paths = std::collections::HashMap::<u32, std::path::PathBuf>::new();
     for index in 0..256 {
         let path = repo.join(format!("file-{index:03}.txt"));
         std::fs::write(&path, format!("TOKEN_{index:03}\n")).expect("write should succeed");
-        let shard_id = super::base_snapshot_shard_id(&format!("file-{index:03}.txt"));
+        let shard_id = super::base_snapshot_shard_id(&format!("file-{index:03}.txt"), shard_count);
         shard_paths.entry(shard_id).or_insert(path);
         if shard_paths.len() >= 2 {
             break;
@@ -410,11 +419,13 @@ fn sharded_base_snapshot_reports_incremental_tokenizing_progress() {
     let storage = temp.path().join("index");
     std::fs::create_dir_all(&repo).expect("repo dir should succeed");
 
+    let shard_count = 2;
+    super::set_shard_count_override(shard_count);
     let target_shard_id = 0;
     let mut file_count = 0usize;
     for index in 0..10_000 {
         let file_name = format!("file-{index:05}.txt");
-        if super::base_snapshot_shard_id(&file_name) != target_shard_id {
+        if super::base_snapshot_shard_id(&file_name, shard_count) != target_shard_id {
             continue;
         }
         std::fs::write(repo.join(&file_name), format!("TOKEN_{index:05}\n"))
@@ -744,5 +755,629 @@ fn full_rebuild_has_a_distinct_base_publication_identity() {
     assert_eq!(
         first.source, second.source,
         "same corpus can have a different publication"
+    );
+}
+
+#[test]
+fn base_snapshot_shard_count_follows_the_corpus() {
+    let megabyte = 1024 * 1024;
+    for (total_bytes, shard_count) in [
+        (0, 1),
+        (megabyte, 1),
+        (2 * megabyte, 1),
+        (2 * megabyte + 1, 2),
+        (4 * megabyte, 2),
+        (4 * megabyte + 1, 4),
+        (16 * megabyte, 8),
+        (32 * megabyte, 16),
+        (64 * megabyte, 16),
+        (u64::MAX, 16),
+    ] {
+        assert_eq!(
+            super::base_snapshot_shard_count(total_bytes),
+            shard_count,
+            "{total_bytes} bytes should spread over {shard_count} shard(s)"
+        );
+    }
+}
+
+proptest! {
+    /// A shard covers one to two megabytes of source, so its slice of the
+    /// vocabulary is a fraction of the global one rather than a copy of it, and
+    /// the count is a power of two below the cap.
+    #[test]
+    fn shard_count_keeps_shards_between_one_and_two_megabytes(
+        total_bytes in 0u64..=256 * 1024 * 1024
+    ) {
+        let megabyte = 1024 * 1024;
+        let shard_count = super::base_snapshot_shard_count(total_bytes);
+        prop_assert!(shard_count.is_power_of_two());
+        prop_assert!(shard_count <= super::BASE_SNAPSHOT_MAX_SHARD_COUNT);
+        if shard_count < super::BASE_SNAPSHOT_MAX_SHARD_COUNT {
+            prop_assert!(
+                total_bytes <= u64::from(shard_count) * super::BASE_SNAPSHOT_TARGET_SHARD_BYTES
+            );
+        }
+        if shard_count > 1 {
+            prop_assert!(total_bytes > u64::from(shard_count) * megabyte);
+        }
+    }
+}
+
+#[test]
+fn base_snapshot_reshards_when_the_shard_count_changes() {
+    let temp = TempDir::new().expect("temp dir");
+    let repo = temp.path().join("repo");
+    let storage = temp.path().join("index");
+    std::fs::create_dir_all(&repo).expect("repo dir should succeed");
+
+    // Enough names to fill every shard the test asks for.
+    let mut names = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for index in 0..10_000 {
+        let name = format!("file-{index:05}.txt");
+        let quarter = &mut names[super::base_snapshot_shard_id(&name, 4) as usize];
+        if quarter.len() < 8 {
+            quarter.push(name);
+        }
+        if names.iter().all(|quarter| quarter.len() == 8) {
+            break;
+        }
+    }
+    let names = names.concat();
+    assert_eq!(names.len(), 32);
+    for name in &names {
+        std::fs::write(repo.join(name), format!("{name}\nTOKEN token\n"))
+            .expect("write should succeed");
+    }
+
+    let build_config = build_config(&repo, &storage);
+    let repo_id = RepoId("repo".into());
+    super::set_shard_count_override(2);
+    WorkspaceBaseSnapshotIndex::build_with_options(
+        &build_config,
+        &repo_id,
+        BaseSnapshotBuildOptions::default(),
+    )
+    .expect("build should succeed");
+    let spread = WorkspaceBaseSnapshotIndex::read_snapshot_metadata(&build_config)
+        .expect("metadata should load")
+        .expect("metadata should exist");
+    assert_eq!(spread.shards.len(), 2);
+    assert_eq!(spread.doc_count, Some(names.len()));
+
+    // Merging both shards into one renumbers every document, so no segment from
+    // the two-shard layout may be reused, and the document count stays exact.
+    super::set_shard_count_override(1);
+    WorkspaceBaseSnapshotIndex::rebuild_with_options(
+        &build_config,
+        &repo_id,
+        BaseSnapshotBuildOptions::default(),
+    )
+    .expect("rebuild should succeed");
+    let merged = WorkspaceBaseSnapshotIndex::read_snapshot_metadata(&build_config)
+        .expect("metadata should load")
+        .expect("metadata should exist");
+    assert_eq!(merged.shards.len(), 1);
+    assert_eq!(merged.doc_count, Some(names.len()));
+    assert!(
+        merged.shards.iter().all(|shard| spread
+            .shards
+            .iter()
+            .all(|previous| previous.segment_id != shard.segment_id)),
+        "a renumbered shard must not reuse a segment from the other layout"
+    );
+}
+
+#[test]
+fn an_unchanged_shard_can_move_between_inline_and_shared_dictionaries() {
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let config = build_config(&repo, &temp.path().join("index"));
+    super::set_shard_count_override(2);
+    let name_in = |shard| {
+        (0..100)
+            .map(|i| format!("{i}.txt"))
+            .find(|name| super::base_snapshot_shard_id(name, 2) == shard)
+            .unwrap()
+    };
+    let left = repo.join(name_in(0));
+    let right = repo.join(name_in(1));
+    std::fs::write(left, "persistent term").unwrap();
+    let build = || {
+        let reader =
+            WorkspaceBaseSnapshotIndex::build_and_open(&config, &RepoId("repo".into())).unwrap();
+        reader.path_catalog().unwrap().len()
+    };
+    assert_eq!(build(), 1);
+    std::fs::write(&right, "other term").unwrap();
+    assert_eq!(build(), 2);
+    std::fs::remove_file(right).unwrap();
+    assert_eq!(build(), 1);
+}
+
+#[test]
+#[cfg(unix)]
+fn sharded_base_snapshot_shares_one_vocabulary_across_its_shards() {
+    let temp = TempDir::new().expect("temp dir");
+    let repo = temp.path().join("repo");
+    let storage = temp.path().join("index");
+    std::fs::create_dir_all(&repo).expect("repo dir should succeed");
+
+    let shard_count = 2;
+    super::set_shard_count_override(shard_count);
+    let mut shard_files = std::collections::BTreeMap::<u32, usize>::new();
+    for index in 0..200 {
+        let file_name = format!("file-{index:03}.txt");
+        let shard_id = super::base_snapshot_shard_id(&file_name, shard_count);
+        // Every file carries the same token, so the shards overlap in the key
+        // table even though their documents differ.
+        std::fs::write(
+            repo.join(&file_name),
+            format!("SHARED_TOKEN_A unique_{index:03}\n"),
+        )
+        .expect("write should succeed");
+        *shard_files.entry(shard_id).or_default() += 1;
+        if shard_files.len() == 2 && shard_files.values().all(|count| *count >= 2) {
+            break;
+        }
+    }
+    assert_eq!(
+        shard_files.len(),
+        2,
+        "expected documents on both shards before the index is built"
+    );
+
+    let build_config = build_config(&repo, &storage);
+    let repo_id = RepoId("repo".into());
+    WorkspaceBaseSnapshotIndex::build_with_options(
+        &build_config,
+        &repo_id,
+        BaseSnapshotBuildOptions::default(),
+    )
+    .expect("build should succeed");
+
+    let index_root = WorkspaceBaseSnapshotIndex::index_root(&build_config);
+    let manifest = FileManifestStore::open(&index_root)
+        .expect("manifest store")
+        .load_current()
+        .expect("current manifest");
+    let reference = manifest
+        .vocabulary
+        .clone()
+        .expect("a two-shard snapshot names a shared vocabulary");
+    assert_eq!(reference.shard_count, shard_count as u64);
+    assert!(
+        index_root.join(&reference.file).exists(),
+        "the manifest has to name a vocabulary that is on disk"
+    );
+
+    // One directory per snapshot, and the only block files on disk are the ones it
+    // names: the shards share blocks rather than each carrying a key table.
+    let (mut blocks, directories) = std::fs::read_dir(&index_root)
+        .expect("index root")
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .fold((Vec::new(), 0), |(mut blocks, directories), name| {
+            if name.starts_with("vocabdir-") {
+                (blocks, directories + 1)
+            } else if name.starts_with("vocab-") {
+                blocks.push(name);
+                (blocks, directories)
+            } else {
+                (blocks, directories)
+            }
+        });
+    assert_eq!(directories, 1, "one vocabulary directory per snapshot");
+    let mut listed = vocabulary_directory_blocks(
+        &std::fs::read(index_root.join(&reference.file)).expect("vocabulary directory"),
+    )
+    .expect("directory blocks");
+    blocks.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(
+        blocks, listed,
+        "the directory names every block, and no block belongs to one shard"
+    );
+
+    let mut shard_indices = Vec::new();
+    for segment in &manifest.active_segments {
+        let dictionary = std::fs::read(
+            index_root
+                .join("segments")
+                .join(&segment.id.0)
+                .join("term_dict.bin"),
+        )
+        .expect("shard dictionary");
+        let key_count = u32::from_le_bytes(dictionary[16..20].try_into().unwrap()) as usize;
+        assert_eq!(
+            dictionary.len(),
+            TERM_DICT_HEADER_LEN + 4 * key_count,
+            "a shared shard stores only its offset column"
+        );
+        assert_eq!(
+            u32::from_le_bytes(dictionary[12..16].try_into().unwrap()),
+            TERM_FLAG_EXTERNAL
+        );
+        shard_indices.push(u32::from_le_bytes(dictionary[20..24].try_into().unwrap()));
+    }
+    shard_indices.sort_unstable();
+    assert_eq!(
+        shard_indices,
+        vec![0, 1],
+        "each shard owns one vocabulary slice"
+    );
+
+    // The dictionary the shards now read through has to answer exactly like the
+    // per-shard dictionaries it replaced, which is what a search exercises.
+    let engine = crate::search_engine::SearchEngine::new(build_config.clone());
+    let query = crate::QueryConfig {
+        regex_pattern: "SHARED_TOKEN_A".into(),
+        patterns: vec!["SHARED_TOKEN_A".into()],
+        ..crate::QueryConfig::default()
+    };
+    let response = engine
+        .search(&query, crate::SearchPolicy::IndexOnly)
+        .expect("index search should succeed");
+    assert!(
+        response.results.matched_lines > 0,
+        "a token every document carries must survive the shared vocabulary"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn sharded_base_snapshot_keeps_reused_shards_and_swaps_only_the_vocabulary() {
+    let temp = TempDir::new().expect("temp dir");
+    let repo = temp.path().join("repo");
+    let storage = temp.path().join("index");
+    std::fs::create_dir_all(&repo).expect("repo dir should succeed");
+
+    let shard_count = 2;
+    super::set_shard_count_override(shard_count);
+    let mut by_shard = std::collections::BTreeMap::<u32, Vec<String>>::new();
+    for index in 0..200 {
+        let file_name = format!("file-{index:03}.txt");
+        let shard_id = super::base_snapshot_shard_id(&file_name, shard_count);
+        std::fs::write(repo.join(&file_name), format!("TOKEN_{index:03}\n"))
+            .expect("write should succeed");
+        by_shard.entry(shard_id).or_default().push(file_name);
+        if by_shard.len() == 2 && by_shard.values().all(|files| files.len() >= 2) {
+            break;
+        }
+    }
+    assert_eq!(by_shard.len(), 2);
+    let changed_shard = *by_shard.keys().min().expect("shard");
+    let untouched_shard = *by_shard.keys().max().expect("shard");
+    let untouched_file = by_shard[&untouched_shard][0].clone();
+
+    let build_config = build_config(&repo, &storage);
+    let repo_id = RepoId("repo".into());
+    WorkspaceBaseSnapshotIndex::build_with_options(
+        &build_config,
+        &repo_id,
+        BaseSnapshotBuildOptions::default(),
+    )
+    .expect("initial build should succeed");
+
+    let index_root = WorkspaceBaseSnapshotIndex::index_root(&build_config);
+    let first_manifest = FileManifestStore::open(&index_root)
+        .expect("manifest store")
+        .load_current()
+        .expect("manifest");
+    let first_vocabulary = first_manifest
+        .vocabulary
+        .clone()
+        .expect("shared vocabulary");
+    let untouched_segment = first_manifest
+        .active_segments
+        .iter()
+        .map(|segment| segment.id.0.clone())
+        .collect::<Vec<_>>();
+
+    let shard_of_segment = |index_root: &Path, segment_id: &str| -> u32 {
+        let dictionary = std::fs::read(
+            index_root
+                .join("segments")
+                .join(segment_id)
+                .join("term_dict.bin"),
+        )
+        .expect("marker");
+        u32::from_le_bytes(dictionary[20..24].try_into().unwrap())
+    };
+    let untouched_segment = untouched_segment
+        .into_iter()
+        .find(|segment_id| shard_of_segment(&index_root, segment_id) == untouched_shard)
+        .expect("the untouched shard has a segment");
+
+    let untouched_dir = index_root.join("segments").join(&untouched_segment);
+    let untouched_postings_inode = std::fs::metadata(untouched_dir.join("postings.bin"))
+        .expect("postings")
+        .ino();
+    let untouched_marker_inode = std::fs::metadata(untouched_dir.join("term_dict.bin"))
+        .expect("marker")
+        .ino();
+
+    // A new document in the other shard adds vocabulary, which forces a new
+    // vocabulary file but must not touch the shard that did not change.
+    let changed_file = by_shard[&changed_shard][0].clone();
+    std::fs::write(
+        repo.join(&changed_file),
+        "TOKEN_CHANGED_ALPHA TOKEN_CHANGED_BETA\n",
+    )
+    .expect("rewrite should succeed");
+
+    WorkspaceBaseSnapshotIndex::build_with_options(
+        &build_config,
+        &repo_id,
+        BaseSnapshotBuildOptions::default(),
+    )
+    .expect("second build should succeed");
+
+    let second_manifest = FileManifestStore::open(&index_root)
+        .expect("manifest store")
+        .load_current()
+        .expect("manifest");
+    let second_vocabulary = second_manifest
+        .vocabulary
+        .clone()
+        .expect("shared vocabulary");
+    assert_ne!(
+        second_vocabulary.file, first_vocabulary.file,
+        "a new key must produce a new vocabulary name"
+    );
+    assert!(
+        second_manifest
+            .active_segments
+            .iter()
+            .any(|segment| segment.id.0 == untouched_segment),
+        "the unchanged shard keeps its segment"
+    );
+    assert_eq!(
+        std::fs::metadata(untouched_dir.join("postings.bin"))
+            .expect("postings")
+            .ino(),
+        untouched_postings_inode,
+        "the unchanged shard's postings are hard-linked, not rewritten"
+    );
+    assert_eq!(
+        std::fs::metadata(untouched_dir.join("term_dict.bin"))
+            .expect("marker")
+            .ino(),
+        untouched_marker_inode,
+        "the unchanged shard's dictionary marker is the published file"
+    );
+    assert!(
+        index_root.join(&second_vocabulary.file).exists(),
+        "the new vocabulary is on disk"
+    );
+
+    // Both the old and the new contents are still findable through the new
+    // vocabulary, which is the check that the swap is consistent.
+    let engine = crate::search_engine::SearchEngine::new(build_config.clone());
+    for pattern in ["TOKEN_CHANGED_ALPHA", "TOKEN_CHANGED_BETA"] {
+        let query = crate::QueryConfig {
+            regex_pattern: pattern.into(),
+            patterns: vec![pattern.into()],
+            ..crate::QueryConfig::default()
+        };
+        let response = engine
+            .search(&query, crate::SearchPolicy::IndexOnly)
+            .expect("index search should succeed");
+        assert!(
+            response.results.matched_lines > 0,
+            "{pattern} must be findable through the new vocabulary"
+        );
+    }
+    let untouched_pattern = std::fs::read_to_string(repo.join(&untouched_file))
+        .expect("read the untouched file")
+        .trim()
+        .to_string();
+    let query = crate::QueryConfig {
+        regex_pattern: untouched_pattern.clone(),
+        patterns: vec![untouched_pattern.clone()],
+        ..crate::QueryConfig::default()
+    };
+    let response = engine
+        .search(&query, crate::SearchPolicy::IndexOnly)
+        .expect("index search should succeed");
+    assert!(
+        response.results.matched_lines > 0,
+        "the reused shard still answers through the new vocabulary"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn a_document_edit_that_keeps_the_key_set_reuses_the_vocabulary() {
+    let temp = TempDir::new().expect("temp dir");
+    let repo = temp.path().join("repo");
+    let storage = temp.path().join("index");
+    std::fs::create_dir_all(&repo).expect("repo dir should succeed");
+
+    let shard_count = 2;
+    super::set_shard_count_override(shard_count);
+    let mut by_shard = std::collections::BTreeMap::<u32, Vec<String>>::new();
+    for index in 0..400 {
+        let file_name = format!("file-{index:03}.txt");
+        let shard_id = super::base_snapshot_shard_id(&file_name, shard_count);
+        // Every document carries a marker plus a long uniform run, so its grams
+        // are a fixed set that survives stretching the run.
+        std::fs::write(
+            repo.join(&file_name),
+            format!("TOKEN_{index:03} {}\n", "a".repeat(40)),
+        )
+        .expect("write should succeed");
+        by_shard.entry(shard_id).or_default().push(file_name);
+        if by_shard.len() == 2 && by_shard.values().all(|files| files.len() >= 2) {
+            break;
+        }
+    }
+    assert_eq!(by_shard.len(), 2);
+    let edited_shard = *by_shard.keys().min().expect("shard");
+    let edited_file = by_shard[&edited_shard][0].clone();
+    let untouched_shard = *by_shard.keys().max().expect("shard");
+
+    let build_config = build_config(&repo, &storage);
+    let repo_id = RepoId("repo".into());
+    WorkspaceBaseSnapshotIndex::build_with_options(
+        &build_config,
+        &repo_id,
+        BaseSnapshotBuildOptions::default(),
+    )
+    .expect("initial build should succeed");
+
+    let index_root = WorkspaceBaseSnapshotIndex::index_root(&build_config);
+    let first_manifest = FileManifestStore::open(&index_root)
+        .expect("manifest store")
+        .load_current()
+        .expect("manifest");
+    let first_vocabulary = first_manifest
+        .vocabulary
+        .clone()
+        .expect("shared vocabulary");
+    let vocabulary_inode = std::fs::metadata(index_root.join(&first_vocabulary.file))
+        .expect("vocabulary")
+        .ino();
+
+    let shard_of_segment = |segment_id: &str| -> u32 {
+        let dictionary = std::fs::read(
+            index_root
+                .join("segments")
+                .join(segment_id)
+                .join("term_dict.bin"),
+        )
+        .expect("dictionary");
+        u32::from_le_bytes(dictionary[20..24].try_into().unwrap())
+    };
+    let untouched_segment = first_manifest
+        .active_segments
+        .iter()
+        .map(|segment| segment.id.0.clone())
+        .find(|segment_id| shard_of_segment(segment_id) == untouched_shard)
+        .expect("the untouched shard has a segment");
+    let untouched_dir = index_root.join("segments").join(&untouched_segment);
+    let untouched_inodes = ["postings.bin", "docs.bin", "term_dict.bin"].map(|name| {
+        (
+            name,
+            std::fs::metadata(untouched_dir.join(name))
+                .expect("reused shard file")
+                .ino(),
+        )
+    });
+
+    // Stretching the uniform run adds postings but no gram: the shard's key set
+    // does not move, so the level above the shards must not move either.
+    let edited_marker = edited_file
+        .trim_start_matches("file-")
+        .trim_end_matches(".txt")
+        .to_string();
+    std::fs::write(
+        repo.join(&edited_file),
+        format!("TOKEN_{edited_marker} {}\n", "a".repeat(120)),
+    )
+    .expect("rewrite should succeed");
+
+    WorkspaceBaseSnapshotIndex::build_with_options(
+        &build_config,
+        &repo_id,
+        BaseSnapshotBuildOptions::default(),
+    )
+    .expect("second build should succeed");
+
+    let second_manifest = FileManifestStore::open(&index_root)
+        .expect("manifest store")
+        .load_current()
+        .expect("manifest");
+    let second_vocabulary = second_manifest
+        .vocabulary
+        .clone()
+        .expect("shared vocabulary");
+    assert_eq!(
+        second_vocabulary.file, first_vocabulary.file,
+        "the vocabulary is a function of the key sets, which did not change"
+    );
+    assert_eq!(
+        std::fs::metadata(index_root.join(&second_vocabulary.file))
+            .expect("vocabulary")
+            .ino(),
+        vocabulary_inode,
+        "an unchanged vocabulary keeps the file a reader may be mapping"
+    );
+    for (name, inode) in untouched_inodes {
+        assert_eq!(
+            std::fs::metadata(untouched_dir.join(name))
+                .expect("reused shard file")
+                .ino(),
+            inode,
+            "{name} of the untouched shard must stay put"
+        );
+    }
+
+    let engine = crate::search_engine::SearchEngine::new(build_config.clone());
+    let query = crate::QueryConfig {
+        regex_pattern: "aaaaaa".into(),
+        patterns: vec!["aaaaaa".into()],
+        ..crate::QueryConfig::default()
+    };
+    let response = engine
+        .search(&query, crate::SearchPolicy::IndexOnly)
+        .expect("index search should succeed");
+    assert!(
+        response.results.matched_lines >= 2,
+        "the edited document is still findable through the reused vocabulary"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn single_shard_base_snapshot_keeps_its_dictionary_inline() {
+    let temp = TempDir::new().expect("temp dir");
+    let repo = temp.path().join("repo");
+    let storage = temp.path().join("index");
+    std::fs::create_dir_all(&repo).expect("repo dir should succeed");
+    std::fs::write(repo.join("a.txt"), "TOKEN_ALPHA TOKEN_BETA\n").expect("write");
+    super::set_shard_count_override(1);
+
+    let build_config = build_config(&repo, &storage);
+    let repo_id = RepoId("repo".into());
+    WorkspaceBaseSnapshotIndex::build_with_options(
+        &build_config,
+        &repo_id,
+        BaseSnapshotBuildOptions::default(),
+    )
+    .expect("build should succeed");
+
+    let index_root = WorkspaceBaseSnapshotIndex::index_root(&build_config);
+    let manifest = FileManifestStore::open(&index_root)
+        .expect("manifest store")
+        .load_current()
+        .expect("manifest");
+    assert!(
+        manifest.vocabulary.is_none(),
+        "one shard has nothing to deduplicate, so it names no vocabulary"
+    );
+    assert_eq!(manifest.active_segments.len(), 1);
+    let dictionary = std::fs::read(
+        index_root
+            .join("segments")
+            .join(&manifest.active_segments[0].id.0)
+            .join("term_dict.bin"),
+    )
+    .expect("dictionary");
+    assert!(
+        dictionary.len() > TERM_DICT_HEADER_LEN,
+        "the single shard keeps its keys inline"
+    );
+    let entries = read_term_dict_file(
+        &index_root
+            .join("segments")
+            .join(&manifest.active_segments[0].id.0)
+            .join("term_dict.bin"),
+    )
+    .expect("entries");
+    assert_eq!(
+        dictionary.len() as u64,
+        TERM_DICT_HEADER_LEN as u64 + TERM_DICT_ENTRY_LEN as u64 * entries.len() as u64
     );
 }

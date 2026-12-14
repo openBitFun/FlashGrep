@@ -8,7 +8,7 @@ use std::{
 use crate::{
     config::BuildConfig,
     error::Result,
-    files::{is_corpus_text_file, is_text_file, scan_paths, scan_repository, ScanOptions},
+    files::{is_corpus_text_file, is_text_file, scan_repository_with_filter},
     index_engine::{reader::SnapshotPathCatalog, workspace::WorkspaceOverlaySnapshotState, RepoId},
     path_filter::PathFilter,
     search::SearchResults,
@@ -21,25 +21,7 @@ pub(super) fn scan_text_repository_files(
     filter: Option<&PathFilter>,
 ) -> Result<Vec<SearchDocument>> {
     let mut files = Vec::new();
-    let scanned = if filter.is_some() {
-        scan_paths(
-            std::slice::from_ref(&build_config.repo_path),
-            Some(&build_config.storage_root),
-            ScanOptions {
-                respect_ignore: matches!(
-                    build_config.corpus_mode,
-                    crate::config::CorpusMode::RespectIgnore
-                ),
-                include_hidden: build_config.include_hidden,
-                max_file_size: build_config.max_file_size,
-                max_depth: None,
-                ignore_files: Vec::new(),
-            },
-            filter,
-        )?
-    } else {
-        scan_repository(build_config)?
-    };
+    let scanned = scan_repository_with_filter(build_config, filter)?;
     for file in scanned {
         if !is_text_file(&file.path)? {
             continue;

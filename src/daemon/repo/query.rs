@@ -39,6 +39,13 @@ impl RepoRuntime {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn drop_workspace_overlay_reader_for_tests(&self) {
+        if let Some(old) = self.workspace_overlay_engine.lock().unwrap().take() {
+            old.retire();
+        }
+    }
+
     pub(super) fn refresh(&self, force: bool) -> Result<RepoStatus> {
         let head_changed = self.observe_git_head_transition()?;
         if force {
@@ -61,13 +68,16 @@ impl RepoRuntime {
     }
 
     pub(super) fn search(&self, request: SearchRequest) -> Result<SearchResponse> {
+        let mut phases = super::phases::PhaseMarks::start("search");
         let _search_activity = self.begin_search_activity();
         if self.observe_git_head_transition()? {
             self.schedule_workspace_probe(Duration::from_millis(0));
         }
+        phases.mark("git_head");
         let scope =
             normalize_repo_scope_args(&self.build_config.repo_path, &request.path_filter_args)?;
         let filter = build_path_filter(&self.build_config.repo_path, &scope)?;
+        phases.mark("scope");
         if request.freshness == crate::config::QueryFreshness::Filesystem {
             return Ok(SearchResponse {
                 repo_id: self.repo_id.clone(),
@@ -93,6 +103,7 @@ impl RepoRuntime {
         }
         let query_filters = QueryFilters::default();
         let status = self.status_snapshot();
+        phases.mark("status");
         if self.branch_transition_pending() {
             return self.search_during_transition(&request, &scope, filter.as_ref(), status);
         }
@@ -128,6 +139,7 @@ impl RepoRuntime {
                     })
                     .transpose()?
                     .flatten();
+                phases.mark("overlay_open");
                 let base_snapshot = match self.open_base_snapshot_reader() {
                     Ok(snapshot) => snapshot,
                     Err(AppError::InvalidIndex(_)) => None,
@@ -136,6 +148,7 @@ impl RepoRuntime {
                     }
                     Err(error) => return Err(error),
                 };
+                phases.mark("base_open");
                 let dirty_stats = self.dirty_catalog_stats();
                 let workspace_snapshot = match self
                     .workspace_search_view
@@ -153,6 +166,7 @@ impl RepoRuntime {
                     }
                     Err(error) => return Err(error),
                 };
+                phases.mark("view_open");
                 let mut response_status = status.clone();
                 super::status::apply_repo_status_dirty_fields(&mut response_status, dirty_stats);
                 let backend = if workspace_snapshot.is_dirty() {
@@ -200,6 +214,8 @@ impl RepoRuntime {
                     }
                     Err(error) => return Err(error),
                 };
+                phases.mark("search");
+                phases.finish();
                 Ok(SearchResponse {
                     repo_id: self.repo_id.clone(),
                     backend,
@@ -627,6 +643,38 @@ mod freshness_tests {
                 .searches_with_match,
             2
         );
+    }
+
+    #[test]
+    fn clean_indexed_search_does_not_schedule_workspace_probe_for_missing_overlay() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = setup(&temp);
+        // A real watcher can independently schedule a probe during the query.
+        runtime.drop_workspace_overlay_reader_for_tests();
+        assert!(!runtime.workspace_probe_pending());
+        assert!(runtime
+            .maintenance_worker
+            .0
+            .lock()
+            .unwrap()
+            .workspace_probe_due_at
+            .is_none());
+
+        let mut search = request(QueryFreshness::Published);
+        search.query.regex_pattern = "BASE_TOKEN".into();
+        search.query.patterns = vec!["BASE_TOKEN".into()];
+        let response = runtime.search(search).unwrap();
+        assert_eq!(response.backend, QueryBackend::IndexedClean);
+        assert_eq!(response.results.matched_lines, 1);
+        assert_eq!(response.status.phase, RepoPhase::ReadyClean);
+        assert!(!runtime.workspace_probe_pending());
+        assert!(runtime
+            .maintenance_worker
+            .0
+            .lock()
+            .unwrap()
+            .workspace_probe_due_at
+            .is_none());
     }
 
     #[test]

@@ -201,6 +201,17 @@ fn format_repo_status_human(status: &RepoStatus) -> String {
             overlay.last_merge_error.as_deref().unwrap_or("-")
         );
     }
+    if let Some(view) = &status.view {
+        let _ = writeln!(output, "view:");
+        let _ = writeln!(output, "  probe_interval_ms: {}", view.probe_interval_ms);
+        let _ = writeln!(
+            output,
+            "  view_age_ms: {}",
+            view.view_age_ms
+                .map_or_else(|| "-".into(), |value| value.to_string())
+        );
+        let _ = writeln!(output, "  refreshing: {}", view.refreshing);
+    }
     output
 }
 
@@ -256,11 +267,20 @@ mod tests {
                 merge_failed: 1,
                 last_merge_error: Some("merge failed".into()),
             }),
+            view: Some(crate::daemon::protocol::RepoViewAge {
+                probe_interval_ms: 300_000,
+                view_age_ms: Some(42),
+                refreshing: false,
+            }),
         };
 
         let rendered = format_repo_status_human(&status);
         assert!(rendered.contains("overlay:"));
         assert!(rendered.contains("merge_attempts: 7"));
         assert!(rendered.contains("last_merge_error: merge failed"));
+        assert!(rendered.contains("view:"));
+        assert!(rendered.contains("probe_interval_ms: 300000"));
+        assert!(rendered.contains("view_age_ms: 42"));
+        assert!(rendered.contains("refreshing: false"));
     }
 }

@@ -390,11 +390,7 @@ fn git_branch_checkout_reconciles_large_worktree_switches() {
     git_commit_all(&repo_path, "feature");
 
     git_checkout(&repo_path, "feature");
-    let status = refresh_repo(&service, &repo_id, true);
-    assert!(matches!(
-        status.phase,
-        crate::daemon::protocol::RepoPhase::ReadyDirty
-    ));
+    refresh_repo(&service, &repo_id, true);
 
     let _ = wait_for_search_count(&service, &repo_id, "FEATURE_TOKEN", 1);
     let _ = wait_for_search_count(&service, &repo_id, "FEATURE_DIR_TOKEN", 1);

@@ -22,7 +22,6 @@ use crate::daemon::{
         Response, SearchProtocolCapabilities, ServerCapabilities, ServerInfo,
     },
     repo::{GlobRequest, OpenRepoRequest, RepoManager, RepoRefreshPolicy, SearchRequest},
-    workspace_location::resolve_repo_config,
 };
 
 impl DaemonService {
@@ -117,11 +116,15 @@ impl DaemonService {
                 false,
             )),
             Request::OpenRepo { params } => {
-                let resolved =
-                    resolve_repo_config(params.repo_path, params.storage_root, params.config)?;
+                let resolved = self.repos.resolve_repo_config(
+                    params.repo_path,
+                    params.storage_root,
+                    params.config,
+                )?;
                 let status = self.repos.open_repo(OpenRepoRequest {
                     build_config: resolved.build_config,
                     refresh_policy: RepoRefreshPolicy {
+                        disable_periodic_reconcile: params.refresh.disable_periodic_reconcile,
                         base_delta_max_segments: params.refresh.base_delta_max_segments,
                         base_delta_max_delete_segments: params
                             .refresh
@@ -281,11 +284,14 @@ impl DaemonService {
         &self,
         params: EnsureRepoParams,
     ) -> Result<(Response, Option<ClientCapabilities>, bool)> {
-        let resolved = resolve_repo_config(params.repo_path, params.storage_root, params.config)?;
+        let resolved =
+            self.repos
+                .resolve_repo_config(params.repo_path, params.storage_root, params.config)?;
         let repo_id = resolved.repo_id();
         let mut status = self.repos.open_repo(OpenRepoRequest {
             build_config: resolved.build_config,
             refresh_policy: RepoRefreshPolicy {
+                disable_periodic_reconcile: params.refresh.disable_periodic_reconcile,
                 base_delta_max_segments: params.refresh.base_delta_max_segments,
                 base_delta_max_delete_segments: params.refresh.base_delta_max_delete_segments,
                 base_delta_max_bytes_ratio: params.refresh.base_delta_max_bytes_ratio,

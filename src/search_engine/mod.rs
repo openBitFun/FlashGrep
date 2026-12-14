@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, io::ErrorKind};
+use std::{
+    collections::BTreeMap,
+    io::ErrorKind,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use crate::{
     base_snapshot_build::BaseSnapshotBuildOptions,
@@ -8,7 +13,7 @@ use crate::{
     index_engine::{reader::SnapshotPathCatalog, RepoId, WorkspaceBaseSnapshotIndex},
     path_filter::PathFilter,
     search::{FileCount, FileMatchCount, SearchResults},
-    workspace::{WorkspaceIndex, WorkspaceIndexOptions},
+    workspace::{WorkspaceIndex, WorkspaceIndexOptions, DEFAULT_WORKSPACE_PROBE_INTERVAL},
     worktree_diff::{diff_against_snapshot_catalog, IndexWorktreeDiff},
 };
 
@@ -47,16 +52,44 @@ pub struct SearchResponse {
 /// workspace overlay materialization but without a long-lived daemon/runtime.
 /// For richer workspace lifecycle, status, and probe-driven maintenance,
 /// prefer `WorkspaceIndex` or the daemon API.
+///
+/// The facade keeps one [`WorkspaceIndex`] for its lifetime, so repeated searches reuse
+/// the workspace view the first one resolved. Set the probe interval to
+/// [`Duration::ZERO`](std::time::Duration::ZERO) to reconcile the worktree on every
+/// search instead.
 #[derive(Debug, Clone)]
 pub struct SearchEngine {
     build_config: BuildConfig,
+    probe_interval: Duration,
+    workspace: Arc<OnceLock<WorkspaceIndex>>,
 }
 
 impl SearchEngine {
     pub fn new(build_config: BuildConfig) -> Self {
         Self {
             build_config: build_config.normalize_lossy(),
+            probe_interval: DEFAULT_WORKSPACE_PROBE_INTERVAL,
+            workspace: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Sets how long a resolved workspace view may answer searches before it is re-probed.
+    pub fn with_probe_interval(mut self, probe_interval: Duration) -> Self {
+        self.probe_interval = probe_interval;
+        self.workspace = Arc::new(OnceLock::new());
+        self
+    }
+
+    /// The workspace facade this engine answers from, opened on first use.
+    fn workspace(&self) -> Result<WorkspaceIndex> {
+        if let Some(workspace) = self.workspace.get() {
+            return Ok(workspace.clone());
+        }
+        let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
+            build_config: self.build_config.clone(),
+            probe_interval: self.probe_interval,
+        })?;
+        Ok(self.workspace.get_or_init(|| workspace).clone())
     }
 
     pub fn build_base_snapshot(&self) -> Result<usize> {
@@ -121,11 +154,7 @@ impl SearchEngine {
     }
 
     pub fn visible_paths(&self, filter: Option<&PathFilter>) -> Result<Vec<String>> {
-        WorkspaceIndex::open(WorkspaceIndexOptions {
-            build_config: self.build_config.clone(),
-        })?
-        .snapshot()?
-        .visible_paths(filter)
+        self.workspace()?.snapshot()?.visible_paths(filter)
     }
 
     pub fn candidate_paths(
@@ -133,11 +162,9 @@ impl SearchEngine {
         config: &QueryConfig,
         filter: Option<&PathFilter>,
     ) -> Result<Vec<String>> {
-        WorkspaceIndex::open(WorkspaceIndexOptions {
-            build_config: self.build_config.clone(),
-        })?
-        .snapshot()?
-        .candidate_paths(config, filter)
+        self.workspace()?
+            .snapshot()?
+            .candidate_paths(config, filter)
     }
 
     pub fn count_matches_by_file_including_zero(
@@ -220,19 +247,16 @@ impl SearchEngine {
         filter: Option<&PathFilter>,
         policy: SearchPolicy,
     ) -> Result<SearchResponse> {
-        match self.open_base_snapshot_reader() {
-            Ok(_) => Ok(SearchResponse {
-                backend: SearchBackend::Index,
-                results: WorkspaceIndex::open(WorkspaceIndexOptions {
-                    build_config: self.build_config.clone(),
-                })?
-                .search_with_filter(config, filter)?,
-            }),
-            Err(AppError::Io(error)) if error.kind() == ErrorKind::NotFound => {
-                self.search_without_index(config, filter, policy)
-            }
-            Err(error) => Err(error),
-        }
+        let workspace = self.workspace()?;
+        let Some(base) = workspace.query_base_snapshot()? else {
+            return self.search_without_index(config, filter, policy);
+        };
+        Ok(SearchResponse {
+            backend: SearchBackend::Index,
+            results: workspace
+                .search_indexed_view(&base, config, filter)?
+                .results,
+        })
     }
 
     fn search_without_index(
@@ -334,6 +358,7 @@ mod tests {
     use crate::{
         config::{BuildConfig, CorpusMode, QueryConfig, TokenizerMode},
         search::SearchMode,
+        AppError,
     };
 
     use super::{SearchBackend, SearchEngine, SearchPolicy};
@@ -593,6 +618,67 @@ mod tests {
         assert_eq!(line_matches.len(), 130);
 
         assert!(line_matches.iter().all(|matched| matched.line_number == 2));
+    }
+
+    #[test]
+    fn a_workspace_without_a_committed_snapshot_defers_to_the_policy() {
+        let temp = tempdir().expect("temp dir should succeed");
+        let repo_path = temp.path().join("repo");
+        fs::create_dir_all(&repo_path).expect("repo dir should succeed");
+        fs::write(
+            repo_path.join("main.rs"),
+            "const NAME: &str = \"NEEDLE_IN_SCAN\";\n",
+        )
+        .expect("write should succeed");
+        let build_config = BuildConfig {
+            git_mode: Default::default(),
+            repo_path: repo_path.clone(),
+            storage_root: repo_path.join(".flashgrep-index-engine"),
+            tokenizer: TokenizerMode::Trigram,
+            corpus_mode: CorpusMode::RespectIgnore,
+            include_hidden: false,
+            max_file_size: 1024 * 1024,
+            min_sparse_len: 3,
+            max_sparse_len: 32,
+        };
+        let engine = SearchEngine::new(build_config);
+        let query = line_match_fixed_query("NEEDLE_IN_SCAN");
+
+        let refused = engine
+            .search(&query, SearchPolicy::IndexOnly)
+            .expect_err("IndexOnly must not answer from a scan");
+        assert!(
+            matches!(refused, AppError::InvalidIndex(_)),
+            "unexpected error: {refused:?}"
+        );
+
+        let scanned = engine
+            .search(&query, SearchPolicy::FallbackToScan)
+            .expect("FallbackToScan should scan");
+        assert_eq!(scanned.backend, SearchBackend::Scan);
+        assert_eq!(scanned.results.matched_lines, 1);
+    }
+
+    #[test]
+    fn missing_committed_segment_obeys_search_policy() {
+        let repo = crate::test_support::TestRepo::new();
+        repo.write("main.rs", "NEEDLE");
+        repo.build();
+        let config = repo.build_config();
+        let root = crate::index_engine::WorkspaceBaseSnapshotIndex::index_root(&config);
+        let segment = fs::read_dir(root.join("segments"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::remove_file(segment.join("docs.bin")).unwrap();
+        let engine = SearchEngine::new(config);
+        let query = line_match_fixed_query("NEEDLE");
+        assert!(engine.search(&query, SearchPolicy::IndexOnly).is_err());
+        let response = engine.search(&query, SearchPolicy::FallbackToScan).unwrap();
+        assert_eq!(response.backend, SearchBackend::Scan);
+        assert_eq!(response.results.matched_lines, 1);
     }
 
     #[test]

@@ -50,6 +50,31 @@ impl WorkspaceOverlaySnapshotState {
     }
 }
 
+impl WorkspaceOverlaySnapshotState {
+    /// Identity of the content this state would publish.
+    ///
+    /// The overlay is a function of these documents and delete keys, so two states with
+    /// the same stamp materialize the same bytes. Callers use it to skip a rebuild, which
+    /// matters because publishing clears the overlay directory first.
+    pub(crate) fn stamp(&self) -> u64 {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&(self.existing_documents.len() as u64).to_le_bytes());
+        for document in &self.existing_documents {
+            hasher.update(document.logical_path.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(&document.size.to_le_bytes());
+            hasher.update(&document.modified_at.to_le_bytes());
+            hasher.update(&document.content_hash);
+        }
+        hasher.update(&(self.deleted_keys.len() as u64).to_le_bytes());
+        for key in &self.deleted_keys {
+            hasher.update(key.logical_path.as_bytes());
+            hasher.update(&[0]);
+        }
+        u64::from(hasher.finalize())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WorkspaceOverlayIngestBatch {
     modified_documents: Vec<IndexDocument>,
@@ -741,17 +766,14 @@ fn build_delete_keys(repo_id: &RepoId, repo_root: &Path, paths: &[String]) -> Re
 
 fn doc_key_for_path(repo_id: &RepoId, repo_root: &Path, path: &str) -> Result<DocKey> {
     let absolute_path = PathBuf::from(path);
-    let logical_path = absolute_path
-        .strip_prefix(repo_root)
-        .map_err(|_| {
-            AppError::Protocol(format!(
-                "path {} is not under repo root {}",
-                absolute_path.display(),
-                repo_root.display()
-            ))
-        })?
-        .to_string_lossy()
-        .into_owned();
+    let relative = absolute_path.strip_prefix(repo_root).map_err(|_| {
+        AppError::Protocol(format!(
+            "path {} is not under repo root {}",
+            absolute_path.display(),
+            repo_root.display()
+        ))
+    })?;
+    let logical_path = crate::path_utils::logical_path_string(relative);
 
     Ok(DocKey {
         repo_id: repo_id.clone(),

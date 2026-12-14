@@ -85,11 +85,7 @@ pub(super) fn document_matches_literal_sequence_plan(
     let text = String::from_utf8_lossy(&doc.source_bytes);
     let folded_storage;
     let haystack = if requires_case_fold {
-        folded_storage = if text.is_ascii() {
-            text.to_ascii_lowercase()
-        } else {
-            text.to_lowercase()
-        };
+        folded_storage = crate::tokenizer::fold(&text);
         folded_storage.as_str()
     } else {
         text.as_ref()
@@ -116,5 +112,5 @@ fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     path == prefix
         || path
             .strip_prefix(prefix)
-            .is_some_and(|suffix| suffix.starts_with(std::path::MAIN_SEPARATOR))
+            .is_some_and(|suffix| suffix.starts_with(std::path::is_separator))
 }

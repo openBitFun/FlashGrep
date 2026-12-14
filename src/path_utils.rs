@@ -25,12 +25,36 @@ pub(crate) fn normalize_path(path: &Path, current_dir: &Path) -> PathBuf {
 pub(crate) fn repo_relative_path(path: &Path, repo_root: &Path) -> String {
     let normalized_path = normalize_lexical_path(path);
     let normalized_root = normalize_lexical_path(repo_root);
-    normalized_path
-        .strip_prefix(&normalized_root)
-        .map(Path::to_path_buf)
-        .unwrap_or(normalized_path)
-        .to_string_lossy()
-        .into_owned()
+    match normalized_path.strip_prefix(&normalized_root) {
+        Ok(relative) => logical_path_string(relative),
+        Err(_) => normalized_path.to_string_lossy().into_owned(),
+    }
+}
+
+/// Git tree paths use forward slashes on every platform. Workspace paths
+/// must produce the same document keys when files are edited or deleted.
+pub(crate) fn logical_path_string(relative: &Path) -> String {
+    let path = relative.to_string_lossy();
+    #[cfg(windows)]
+    {
+        path.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        path.into_owned()
+    }
+}
+
+/// IndexEngine callers may supply native document keys. Include the native
+/// separator as well as Git's separator when looking up descendants.
+pub(crate) fn descendant_prefixes(path: &str) -> impl Iterator<Item = String> {
+    let prefix = if path.is_empty() {
+        String::new()
+    } else {
+        format!("{path}/")
+    };
+    let native = (cfg!(windows) && !path.is_empty()).then(|| format!("{path}\\"));
+    std::iter::once(prefix).chain(native)
 }
 
 pub(crate) fn resolve_repo_path(repo_root: &Path, path: &str) -> PathBuf {

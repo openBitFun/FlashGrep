@@ -63,6 +63,43 @@ impl std::fmt::Debug for GitBlobReaderPool {
     }
 }
 
+pub(crate) fn git_index_path(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git.join("index"));
+    }
+    let contents = std::fs::read_to_string(dot_git).ok()?;
+    let directory = Path::new(contents.trim().strip_prefix("gitdir:")?.trim());
+    Some(crate::path_utils::normalize_lexical_path(
+        &root.join(directory).join("index"),
+    ))
+}
+
+pub(crate) fn tracked_worktree_paths(root: &Path) -> Result<std::collections::BTreeSet<String>> {
+    let output = crate::process::command("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "--cached", "-z"])
+        .output()?;
+    if !output.status.success() {
+        return Err(AppError::InvalidIndex(format!(
+            "could not read Git membership: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            std::str::from_utf8(path)
+                .map(str::to_owned)
+                .map_err(|_| AppError::InvalidIndex("Git member path is not UTF-8".into()))
+        })
+        .collect()
+}
+
 pub(crate) fn resolve_git_head(
     repo_root: &Path,
     should_cancel: &mut impl FnMut() -> bool,

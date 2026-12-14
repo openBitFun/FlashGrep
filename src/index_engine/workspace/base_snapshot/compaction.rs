@@ -59,6 +59,7 @@ impl WorkspaceBaseSnapshotIndex {
                 return Err(AppError::Cancelled);
             }
             let parent = manifest_store.load_current()?;
+            segment_store.attach_manifest(&parent)?;
             let stats = MergeStats {
                 segment_count: parent.active_segments.len(),
                 delete_segment_count: parent.active_delete_segments.len(),
@@ -204,6 +205,13 @@ impl WorkspaceBaseSnapshotIndex {
             &reader_manifests,
         )?;
         reclaimer.execute(&candidates, &manifest_store, &segment_store, &delete_store)?;
+        let mut vocabularies = std::collections::HashSet::new();
+        for meta in manifest_store.list_manifests()? {
+            if let Some(reference) = manifest_store.load_manifest(&meta.manifest_id)?.vocabulary {
+                vocabularies.insert(reference.file);
+            }
+        }
+        super::remove_unreferenced_vocabularies(&index_root, &vocabularies)?;
         Ok(candidates.len())
     }
 }

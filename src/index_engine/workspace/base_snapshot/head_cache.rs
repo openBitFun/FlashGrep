@@ -190,6 +190,9 @@ fn manifest_artifacts_valid(build_config: &BuildConfig, manifest: &Manifest) -> 
     ) else {
         return false;
     };
+    if segment_store.attach_manifest(manifest).is_err() {
+        return false;
+    }
     if !manifest
         .active_segments
         .iter()

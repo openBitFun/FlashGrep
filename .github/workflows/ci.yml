@@ -2,6 +2,21 @@ name: ci
 
 on:
   workflow_dispatch:
+    inputs:
+      soak_minutes:
+        description: Concurrent search on 200,000 files (minutes after indexing)
+        type: choice
+        default: '0'
+        options: ['0', '30', '120', '240']
+      coldstart_runs:
+        description: MCP cold-start A/B runs per cell (0 disables)
+        type: choice
+        default: '0'
+        options: ['0', '5', '10']
+      coldstart_before_ref:
+        description: Baseline ref for mcp/server.js (empty = current server only)
+        type: string
+        default: ''
   push:
     branches:
       - main
@@ -15,9 +30,85 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  large-repo-soak:
+    if: github.event_name == 'workflow_dispatch' && inputs.soak_minutes != '0'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo fetch --locked
+      - name: Run concurrent searches and edits through the packaged Rust crate
+        env:
+          FLASHGREP_SOAK_MINUTES: ${{ inputs.soak_minutes }}
+        run: python scripts/test-crate-consumer.py --soak
+
+  mcp-coldstart:
+    if: github.event_name == 'workflow_dispatch' && inputs.coldstart_runs != '0'
+    name: mcp-coldstart (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 18
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Cache Rust dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+
+      - name: Build the release binary
+        run: cargo build --locked --release --bin flashgrep
+
+      - name: Measure the cold-start first call
+        shell: bash
+        env:
+          # A cold start costs more on Windows, so the sweep there uses fewer
+          # samples per cell instead of running past the job timeout. Every
+          # column is a median of its own samples; nothing is pooled.
+          COLDSTART_RUNS: ${{ matrix.os == 'windows-latest' && '3' || inputs.coldstart_runs }}
+          COLDSTART_BEFORE_REF: ${{ inputs.coldstart_before_ref }}
+          COLDSTART_SUMMARY_TITLE: cold-start first call (${{ matrix.os }}, ${{ matrix.os == 'windows-latest' && '3' || inputs.coldstart_runs }} runs per cell)
+        run: |
+          args=(--runs "${COLDSTART_RUNS}" --summary-title "${COLDSTART_SUMMARY_TITLE}")
+          if [ -n "${COLDSTART_BEFORE_REF}" ]; then
+            args+=(--before-ref "${COLDSTART_BEFORE_REF}")
+          fi
+          python scripts/bench-mcp-coldstart.py "${args[@]}"
+
   rust-checks:
-    name: rust-checks
-    runs-on: ubuntu-latest
+    name: rust-checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     timeout-minutes: 30
 
     steps:
@@ -29,8 +120,17 @@ jobs:
         with:
           node-version: 18
 
-      - name: Install benchmark tools
+      - name: Install ripgrep on Linux
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --yes ripgrep
+
+      - name: Install ripgrep on macOS
+        if: runner.os == 'macOS'
+        run: command -v rg || brew install ripgrep
+
+      - name: Install ripgrep on Windows
+        if: runner.os == 'Windows'
+        run: if (!(Get-Command rg -ErrorAction SilentlyContinue)) { choco install ripgrep -y }
 
       - name: Cache Rust dependencies
         uses: actions/cache@v4
@@ -48,6 +148,7 @@ jobs:
           rustc -Vv
           cargo -V
           node --version
+          rg --version
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -56,9 +157,15 @@ jobs:
         run: cargo clippy --all-targets --all-features
 
       - name: Build the daemon used by benchmark tests
-        run: cargo build --locked --all-features --bin flashgrep
+        run: cargo build --locked --bin flashgrep
 
       - name: Run tests
         env:
-          CARGO_BIN_EXE_flashgrep: ${{ github.workspace }}/target/debug/flashgrep
-        run: cargo test --locked --all-targets --all-features
+          CARGO_BIN_EXE_flashgrep: ${{ github.workspace }}/target/debug/flashgrep${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: cargo test --locked --all-targets --all-features --no-fail-fast
+
+      - name: Test documented Rust examples
+        run: cargo test --locked --doc
+
+      - name: Test the packaged crate from a downstream project
+        run: python scripts/test-crate-consumer.py

@@ -55,7 +55,8 @@ pub use search_engine::{SearchBackend, SearchEngine, SearchPolicy, SearchRespons
 #[deprecated(note = "Use the daemon process API instead of direct workspace library facades.")]
 pub use workspace::{
     WorkspaceFreshness, WorkspaceFreshnessState, WorkspaceIndex, WorkspaceIndexOptions,
-    WorkspaceSearchProfile, WorkspaceSearchTimings, WorkspaceSnapshot,
+    WorkspaceQueryOutcome, WorkspaceSearchProfile, WorkspaceSearchTimings, WorkspaceSnapshot,
+    WorkspaceViewFreshness, WorkspaceViewState, DEFAULT_WORKSPACE_PROBE_INTERVAL,
 };
 #[deprecated(
     note = "Use daemon protocol workspace/status APIs; raw worktree diff types are not the stable external contract."

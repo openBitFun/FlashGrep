@@ -14,7 +14,8 @@ pub(super) fn build_sharded_base_snapshot(
 ) -> Result<(usize, Vec<WorkspaceBaseSnapshotShardMetadata>)> {
     fs::create_dir_all(index_root)?;
     let _ = FileDeleteStore::open(index_root)?;
-    let shard_builds = partition_base_snapshot_shards(files);
+    let shard_count = base_snapshot_shard_count(files.iter().map(|file| file.size).sum());
+    let shard_builds = partition_base_snapshot_shards(files, shard_count);
     let shard_total = shard_builds.len();
     let total_files = shard_builds
         .iter()
@@ -147,6 +148,44 @@ pub(super) fn build_sharded_base_snapshot(
     }
 
     active_segments.sort_unstable_by(|left, right| left.id.0.cmp(&right.id.0));
+    let vocabulary = install_base_snapshot_vocabulary(
+        index_root,
+        &mut active_segments,
+        &mut shard_metadata,
+        previous_snapshot.and_then(|snapshot| snapshot.vocabulary.as_ref()),
+    )?;
+    // The same documents can acquire a different offset column when the global
+    // vocabulary splits a block or a shard moves between inline and shared form.
+    let config_fingerprint = base_snapshot_config_fingerprint(build_config);
+    for (slice, shard) in shard_metadata.iter_mut().enumerate() {
+        let base_id =
+            base_snapshot_segment_id(shard.shard_id, &shard.fingerprint, &config_fingerprint);
+        let dir = index_root.join("segments").join(&shard.segment_id);
+        let id = match &vocabulary {
+            Some(reference) => {
+                let subdivisions =
+                    crate::index_engine::segment::sub_block_count(reference.key_count as usize);
+                SegmentId(format!("{}-v{subdivisions}-{slice}", base_id.0))
+            }
+            None => base_id,
+        };
+        if id.0 != shard.segment_id {
+            let segment = active_segments
+                .iter_mut()
+                .find(|s| s.id.0 == shard.segment_id)
+                .ok_or_else(|| {
+                    AppError::InvalidIndex(format!("missing segment {}", shard.segment_id))
+                })?;
+            let meta_path = dir.join(SEGMENT_META_FILE);
+            let mut meta = crate::index_engine::segment::read_segment_meta(&meta_path)?;
+            meta.segment_id = id.clone();
+            fs::remove_file(&meta_path)?; // A reused segment may be hard-linked to a live snapshot.
+            write_segment_meta(&meta_path, &meta)?;
+            fs::rename(&dir, index_root.join("segments").join(&id.0))?;
+            shard.segment_id = id.0.clone();
+            segment.id = id;
+        }
+    }
     report_progress(
         on_progress,
         IndexProgressPhase::Writing,
@@ -196,6 +235,7 @@ pub(super) fn build_sharded_base_snapshot(
         active_segments,
         active_delete_segments: Vec::new(),
         source,
+        vocabulary,
     })?;
     report_progress(
         on_progress,

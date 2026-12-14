@@ -60,24 +60,34 @@ pub(crate) fn ascii_fold_is_exact(ch: char) -> bool {
 
 pub(crate) fn plan_query(config: &crate::config::QueryConfig) -> Result<QueryPlan> {
     let mut plan = plan(&config.planning_pattern())?;
-    if config.case_insensitive {
-        for branch in &mut plan.branches {
-            branch.literals = branch
-                .literals
-                .iter()
-                .flat_map(|literal| literal.split(|ch| !ascii_fold_is_exact(ch)))
-                .filter(|part| !part.is_empty())
-                .map(str::to_owned)
-                .collect();
-        }
-        if plan
-            .branches
+    if !config.case_insensitive {
+        // The index folds documents and literals one character at a time
+        // (`tokenizer::fold`), so `literal ⊆ document` already implies
+        // `fold(literal) ⊆ fold(document)` for every literal. A case-sensitive
+        // literal can therefore be used as a candidate unchanged.
+        return Ok(plan);
+    }
+
+    // Case-insensitive matching equates characters through Unicode simple
+    // folding, which the index fold does not reproduce. Characters outside that
+    // fold set split the literal; when a branch loses all of its literals, the
+    // caller falls back to a full scan.
+    for branch in &mut plan.branches {
+        branch.literals = branch
+            .literals
             .iter()
-            .any(|branch| branch.literals.is_empty())
-        {
-            plan.branches.clear();
-            plan.fallback_to_scan = true;
-        }
+            .flat_map(|literal| literal.split(|ch| !ascii_fold_is_exact(ch)))
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    if plan
+        .branches
+        .iter()
+        .any(|branch| branch.literals.is_empty())
+    {
+        plan.branches.clear();
+        plan.fallback_to_scan = true;
     }
     Ok(plan)
 }
@@ -385,5 +395,130 @@ mod tests {
         let plan = plan(r"\bPM_RESUME\b").expect("test should succeed");
         assert_eq!(plan.branches.len(), 1);
         assert_eq!(plan.branches[0].literals, vec!["PM_RESUME"]);
+    }
+}
+
+/// Property tests for the fold obligation behind indexed candidate generation.
+///
+/// The index stores lowercased grams for both documents and query literals, so
+/// a candidate literal is only usable when
+/// `literal ⊆ document ⇒ fold(literal) ⊆ fold(document)`. `tokenizer::fold`
+/// guarantees that implication by construction for case-sensitive literals;
+/// `ascii_fold_is_exact` extends it to case-insensitive matching. Token
+/// locality (that a folded-visible literal yields document-visible grams) is
+/// proven separately by the tokenizer property test; together they keep the
+/// candidate set a superset of the real matches.
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod fold_properties {
+    use proptest::prelude::*;
+
+    use super::{ascii_fold_is_exact, plan_query};
+    use crate::tokenizer::fold;
+    use crate::QueryConfig;
+
+    /// Covers every fold hazard the candidate path has to survive: the Greek
+    /// final sigma, the simple-fold set behind `ascii_fold_is_exact` (long s
+    /// and the Kelvin sign), and a character whose lowercase mapping expands to
+    /// several characters.
+    const ALPHABET: &[char] = &[
+        'a', 'b', 'i', 'k', 's', 'z', 'A', 'I', 'K', 'S', 'Z', '0', '7', '_', ' ', '.', ':', '/',
+        'Α', 'Σ', 'σ', 'ς', 'α', 'İ', 'ß', 'ẞ', 'ſ', '\u{212a}', '€', '日', '\u{0301}',
+    ];
+
+    fn text_strategy() -> impl Strategy<Value = String> {
+        proptest::collection::vec(proptest::sample::select(ALPHABET), 0..28)
+            .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    fn slice_chars(text: &str, start: usize, len: usize) -> String {
+        text.chars().skip(start).take(len).collect()
+    }
+
+    fn literal_config(literal: &str, case_insensitive: bool) -> QueryConfig {
+        QueryConfig {
+            regex_pattern: literal.to_string(),
+            fixed_strings: true,
+            case_insensitive,
+            ..QueryConfig::default()
+        }
+    }
+
+    proptest! {
+        /// Every literal the planner keeps is visible in the folded document
+        /// whenever the query actually matches it.
+        #[test]
+        fn planned_candidate_literals_stay_visible_in_the_folded_document(
+            doc in text_strategy(),
+            start in 0usize..28,
+            len in 1usize..14,
+            case_insensitive in any::<bool>(),
+        ) {
+            let query = slice_chars(&doc, start, len);
+            prop_assume!(!query.is_empty());
+
+            // "Matches" is deliberately an under-approximation of the real
+            // matcher: for case-insensitive queries the alphabet is restricted
+            // to characters whose simple-fold orbit is exactly
+            // `{ch, ch.to_ascii_uppercase()}`, so folded containment is a real
+            // `(?i)` match.
+            let matches = if case_insensitive {
+                prop_assume!(query.chars().all(ascii_fold_is_exact));
+                fold(&doc).contains(&fold(&query))
+            } else {
+                doc.contains(&query)
+            };
+            prop_assume!(matches);
+
+            let plan = plan_query(&literal_config(&query, case_insensitive))
+                .expect("literal query should plan");
+            if plan.fallback_to_scan {
+                return Ok(());
+            }
+
+            let folded_doc = fold(&doc);
+            let visible = plan.branches.iter().any(|branch| {
+                !branch.literals.is_empty()
+                    && branch
+                        .literals
+                        .iter()
+                        .all(|literal| folded_doc.contains(&fold(literal)))
+            });
+            prop_assert!(
+                visible,
+                "query {:?} (case_insensitive={}) matches {:?} but its candidate literals {:?} are not all visible in the folded document",
+                query,
+                case_insensitive,
+                doc,
+                plan.branches.iter().map(|branch| branch.literals.clone()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn greek_final_sigma_stays_indexable() {
+        // "ΑΣΣ" occurs in "ΧΑΣΣΑ". The character-wise index fold maps both to
+        // "ασς" and "χασσα", so the literal stays visible and can still prune
+        // candidates instead of degrading to a full scan.
+        let plan = plan_query(&literal_config("ΑΣΣ", false)).expect("query should plan");
+        assert!(!plan.fallback_to_scan);
+        assert_eq!(plan.branches.len(), 1);
+        assert_eq!(plan.branches[0].literals, vec!["ΑΣΣ"]);
+        assert!(fold("ΧΑΣΣΑ").contains(&fold("ΑΣΣ")));
+    }
+
+    #[test]
+    fn case_sensitive_literals_are_kept_intact() {
+        let plan = plan_query(&literal_config("foo_bar", false)).expect("query should plan");
+        assert!(!plan.fallback_to_scan);
+        assert_eq!(plan.branches.len(), 1);
+        assert_eq!(plan.branches[0].literals, vec!["foo_bar"]);
+    }
+
+    #[test]
+    fn case_insensitive_literals_still_avoid_the_simple_fold_set() {
+        let plan = plan_query(&literal_config("ask", true)).expect("query should plan");
+        assert!(!plan.fallback_to_scan);
+        assert_eq!(plan.branches[0].literals, vec!["a"]);
     }
 }

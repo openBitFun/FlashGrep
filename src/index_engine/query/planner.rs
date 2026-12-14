@@ -160,11 +160,7 @@ fn collect_branch_literals(literals: &[String], case_insensitive: bool) -> Vec<S
         .iter()
         .map(|literal| {
             if case_insensitive {
-                if literal.is_ascii() {
-                    literal.to_ascii_lowercase()
-                } else {
-                    literal.to_lowercase()
-                }
+                crate::tokenizer::fold(literal)
             } else {
                 literal.clone()
             }

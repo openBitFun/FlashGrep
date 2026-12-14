@@ -139,9 +139,9 @@ fn sampled_dirty_worktree_fixture_limits_files_but_keeps_required_matches() {
                 .to_string_lossy()
                 .into_owned()
         })
+        .map(|path| path.replace('\\', "/"))
         .filter(|path| !path.starts_with(".flashgrep-index-engine/"))
         .filter(|path| path != ".git" && !path.starts_with(".git/"))
-        .map(|path| path.replace('\\', "/"))
         .collect::<Vec<_>>();
 
     assert_eq!(copied.len(), 2);

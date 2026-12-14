@@ -42,18 +42,26 @@ fn reserve_event_bytes(bytes: &std::sync::atomic::AtomicUsize, requested: usize)
         .is_ok()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WorkspaceProbeScope {
+    #[default]
+    Paths,
+    RetryPaths,
+    Full,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct WorkspaceEventBuffer {
     pub(super) observed: bool,
     pub(super) revision: u64,
-    pub(super) full_probe_required: bool,
+    pub(super) scope: WorkspaceProbeScope,
     pub(super) candidate_paths: HashSet<PathBuf>,
     candidate_bytes: usize,
 }
 
 impl WorkspaceEventBuffer {
     pub(super) fn use_fast_path(&self) -> bool {
-        self.observed && !self.full_probe_required && !self.candidate_paths.is_empty()
+        self.observed && self.scope != WorkspaceProbeScope::Full && !self.candidate_paths.is_empty()
     }
 }
 
@@ -176,7 +184,7 @@ impl RepoRuntime {
             return;
         }
         if self.build_config.git_mode == crate::config::GitMode::Auto {
-            if let Some(index) = super::membership::git_index_path(&repo_path) {
+            if let Some(index) = crate::git_snapshot::git_index_path(&repo_path) {
                 if let Some(directory) = index.parent().filter(|p| !p.starts_with(&repo_path)) {
                     if let Err(error) = watcher.watch(directory, RecursiveMode::NonRecursive) {
                         eprintln!("flashgrep[watch][warn] Git metadata watch unavailable for {}: {error}; periodic reconciliation remains enabled", directory.display());
@@ -253,28 +261,47 @@ impl RepoRuntime {
             paths.clear();
             full_probe_required = true;
         }
-        if !full_probe_required && paths.is_empty() {
-            return;
+        if full_probe_required {
+            self.enqueue_full_workspace_probe();
+        } else if !paths.is_empty() {
+            self.enqueue_workspace_events(paths, WorkspaceProbeScope::Paths);
         }
-        self.enqueue_workspace_events(paths, full_probe_required);
     }
 
     pub(super) fn enqueue_full_workspace_probe(&self) {
-        self.enqueue_workspace_events(Vec::new(), true);
+        self.enqueue_workspace_events(Vec::new(), WorkspaceProbeScope::Full);
     }
 
-    fn enqueue_workspace_events(&self, paths: Vec<PathBuf>, full_probe_required: bool) {
+    pub(super) fn enqueue_workspace_events(&self, paths: Vec<PathBuf>, scope: WorkspaceProbeScope) {
+        self.buffer_workspace_events(paths, scope, None);
+    }
+
+    pub(super) fn requeue_workspace_paths(&self, paths: Vec<PathBuf>, revision: u64) {
+        self.buffer_workspace_events(paths, WorkspaceProbeScope::RetryPaths, Some(revision));
+    }
+
+    fn buffer_workspace_events(
+        &self,
+        paths: Vec<PathBuf>,
+        scope: WorkspaceProbeScope,
+        revision: Option<u64>,
+    ) {
         let mut buffer = match self.workspace_event_buffer.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        buffer.revision = self.observe_workspace_revision();
+        buffer.revision = buffer
+            .revision
+            .max(revision.unwrap_or_else(|| self.observe_workspace_revision()));
         buffer.observed = true;
-        if full_probe_required {
-            buffer.full_probe_required = true;
+        if scope == WorkspaceProbeScope::Full {
+            buffer.scope = scope;
             buffer.candidate_paths.clear();
             buffer.candidate_bytes = 0;
-        } else if !buffer.full_probe_required {
+        } else if buffer.scope != WorkspaceProbeScope::Full {
+            if scope == WorkspaceProbeScope::RetryPaths {
+                buffer.scope = scope;
+            }
             for path in paths {
                 if buffer.candidate_paths.contains(&path) {
                     continue;
@@ -284,18 +311,25 @@ impl RepoRuntime {
                 if buffer.candidate_paths.len() > WATCH_EVENT_CANDIDATE_LIMIT
                     || buffer.candidate_bytes > WATCH_EVENT_PATH_BYTES
                 {
-                    buffer.full_probe_required = true;
+                    buffer.scope = WorkspaceProbeScope::Full;
                     buffer.candidate_paths.clear();
                     buffer.candidate_bytes = 0;
                     break;
                 }
             }
         }
-        drop(buffer);
+        // Completion reads this same buffer under its lock. A delayed store
+        // after unlocking could mark an already consumed batch pending again.
         self.workspace_probe_pending
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(true, std::sync::atomic::Ordering::Release);
+        drop(buffer);
         self.invalidate_glob_cache();
-        self.schedule_workspace_probe(super::maintenance::GIT_WORKSPACE_EVENT_RETRY_DELAY);
+        let delay = if scope == WorkspaceProbeScope::RetryPaths {
+            super::maintenance::LOCKED_PATH_RETRY_DELAY
+        } else {
+            super::maintenance::GIT_WORKSPACE_EVENT_RETRY_DELAY
+        };
+        self.schedule_workspace_probe(delay);
         self.emit_workspace_status_changed();
     }
 
@@ -306,7 +340,7 @@ impl RepoRuntime {
             self.build_config.repo_path.join(path)
         };
         if self.build_config.git_mode == crate::config::GitMode::Auto {
-            if let Some(index) = super::membership::git_index_path(&self.build_config.repo_path) {
+            if let Some(index) = crate::git_snapshot::git_index_path(&self.build_config.repo_path) {
                 if path == index
                     || index
                         .parent()

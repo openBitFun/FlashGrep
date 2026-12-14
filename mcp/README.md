@@ -158,6 +158,14 @@ args = ["<FLASHGREP_MCP_DIR>/server.js"]
 
 常用于确认仓库路径、索引状态，以及当前是否已有可用的基础索引。
 
+`status.view` 说明本次回答所依据的视图有多旧，和进程内 facade 的 `WorkspaceViewFreshness` 是同一组语义：
+
+- `probe_interval_ms`：daemon 重新走查工作树的节奏，有 worktree watcher 时为 `300000`（事件驱动，定时器只兜底），无 watcher 时为 `100`。
+- `view_age_ms`：本进程上一次对齐完成至今的毫秒数。刚从磁盘恢复视图、走查尚未落地时该字段缺省——此时 `workspace_probe_pending` / `view.refreshing` 为 `true`，表示数据在手但年龄未知、刷新已在路上。
+- `refreshing`：当前是否有走查在排队或执行。
+
+`phase` 为 `ready_clean` / `ready_dirty` 说明视图反映的是否是当前工作树，`view` 说明它落后多少。
+
 ### `build_index`
 
 异步启动基础索引构建并立即返回。普通搜索无需先调用该工具；`search_code` 会在缺少索引时自动启动后台构建。
@@ -169,6 +177,8 @@ args = ["<FLASHGREP_MCP_DIR>/server.js"]
 用于在当前仓库中执行代码搜索。
 
 索引尚未建立或正在构建时，搜索会立即使用过渡后端返回结果，不会等待索引完成。响应中的 `backend` 字段会说明本次使用的是索引还是过渡搜索。
+
+daemon 重启后索引仍已发布，搜索直接读恢复出来的视图，工作树走查在后台进行，不在首答的路径上：本次响应的 `status.view.refreshing` 为 `true`、`status.view.view_age_ms` 缺省，`repo_status` 在做完走查后给出年龄。
 
 同一工作区启动的多个 MCP session 会连接同一个 managed daemon，共享索引 reader、后台构建任务和 workspace watcher。搜索请求可以并发执行；过渡 `rg` 搜索达到 `global_max_results` 后会主动结束子进程，避免高频匹配在大型仓库中持续占用 CPU 和内存。
 

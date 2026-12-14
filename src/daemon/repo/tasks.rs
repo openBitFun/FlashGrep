@@ -271,8 +271,8 @@ impl RepoRuntime {
         )?
         .indexed_docs;
         self.bootstrap_from_existing_snapshot()?;
+        self.reconcile_after_base_build()?;
         drop(discovery);
-        self.refresh_workspace_overlay()?;
         {
             let mut state = match self.state.lock() {
                 Ok(guard) => guard,
@@ -298,8 +298,8 @@ impl RepoRuntime {
         )?
         .indexed_docs;
         self.bootstrap_from_existing_snapshot()?;
+        self.reconcile_after_base_build()?;
         drop(discovery);
-        self.refresh_workspace_overlay()?;
         {
             let mut state = match self.state.lock() {
                 Ok(guard) => guard,

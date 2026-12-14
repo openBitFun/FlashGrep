@@ -79,15 +79,24 @@ impl CorpusMode {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum QueryFreshness {
+    /// Answer from the view the owner has published. This is the probe-interval
+    /// behaviour: the answer is at most one probe interval (plus one walk) old, and the
+    /// owner says how old it is — `ReadyDirty` with `view_age` from the daemon,
+    /// `WorkspaceViewState::ReadyDirty` from the in-process facade.
     #[default]
     Published,
+    /// Reconcile before answering, which is the same axis at a zero probe interval. Costs
+    /// whatever the walk costs, on the query.
     Reconciled,
+    /// Skip the index and scan the worktree.
     Filesystem,
 }
 
 /// Git is an optional optimization. Filesystem mode never discovers a Git root
 /// or uses commit snapshots/membership, even inside an existing worktree.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum GitMode {
     #[default]

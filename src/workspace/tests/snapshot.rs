@@ -7,6 +7,7 @@ fn ensure_base_snapshot_publishes_base_shard_metadata_used_by_base_snapshot_info
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
 
@@ -42,6 +43,7 @@ fn ensure_base_snapshot_publishes_compact_base_manifest() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
     workspace
@@ -77,6 +79,7 @@ fn workspace_search_and_snapshot_use_base_shard_without_legacy_index() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
     workspace
@@ -97,6 +100,9 @@ fn workspace_search_and_snapshot_use_base_shard_without_legacy_index() {
     let snapshot = workspace.snapshot().expect("snapshot should succeed");
     repo.write("base.rs", "const NAME: &str = \"DIRTY\";\n");
 
+    workspace
+        .refresh_workspace_view()
+        .expect("refresh should pick up the edit");
     let live_results = workspace
         .search(&query("DIRTY"))
         .expect("workspace search should see dirty contents");
@@ -133,6 +139,7 @@ fn workspace_exposes_git_snapshot_identity() {
 
     let workspace = WorkspaceIndex::open(WorkspaceIndexOptions {
         build_config: repo.build_config(),
+        ..Default::default()
     })
     .expect("workspace should open");
 
